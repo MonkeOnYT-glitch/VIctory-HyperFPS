@@ -7188,14 +7188,33 @@ impl Host {
         let ahead = Split::begin();
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let mut batch = Batch::reused();
+        let fast2 = submit_fast_2();
+        static ASK_GUARDED: OnceLock<bool> = OnceLock::new();
+        let ask_guarded = fast2 && *ASK_GUARDED.get_or_init(|| std::env::var_os("VICTORY_ASK_GUARDED").is_none_or(|v| v != "0"));
         // `VICTORY_ASK_FIRST`: the submission's one asking begun now, on a
         // thread of its own, beside the planning and the look at flights
         // below; it is waited for where it was made before.
         let asked_first = (late && crate::watch::first() && !upcheck::on()).then(|| {
             batch.copy_spans(runs);
-            let ranges: Vec<(usize, usize)> = batch.spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)).collect();
+            let mut guarded = Vec::new();
+            {
+                let Batch { spans, ranges, .. } = &mut batch;
+                ranges.clear();
+                for s in spans.iter() {
+                    if s.0.asked_ahead() {
+                        ranges.push((s.1, s.2));
+                    } else if ask_guarded && s.0.is_guarded() {
+                        guarded.push((s.1, s.2));
+                    }
+                }
+            }
+            let ranges = batch.ranges.clone();
             SPLIT[8].fetch_add(ahead.so_far(), Ordering::Relaxed);
-            let first = crate::watch::ask_first(ranges);
+            let first = if fast2 {
+                crate::watch::ask_first_all(ranges, guarded)
+            } else {
+                crate::watch::ask_first(ranges)
+            };
             ahead.part(0);
             first
         });
@@ -7325,12 +7344,10 @@ impl Host {
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
-            batch.copy_spans(runs);
             let mut guarded_ranges: Vec<(usize, usize)> = Vec::new();
-            let fast2 = submit_fast_2();
-            static ASK_GUARDED: OnceLock<bool> = OnceLock::new();
-            let ask_guarded = fast2 && *ASK_GUARDED.get_or_init(|| std::env::var_os("VICTORY_ASK_GUARDED").is_none_or(|v| v != "0"));
-            {
+            let mut own_added_ahead = false;
+            if asked_first.is_none() {
+                batch.copy_spans(runs);
                 let Batch { spans, ranges, .. } = &mut batch;
                 ranges.clear();
                 for s in spans.iter() {
@@ -7340,26 +7357,53 @@ impl Host {
                         guarded_ranges.push((s.1, s.2));
                     }
                 }
+            } else if let Some(own) = &own {
+                own_added_ahead = batch.copy_spans_add(own.list());
+                if own_added_ahead || (ask_guarded && (waited_for_flights || settled_for_sweep)) {
+                    let Batch { spans, ranges, .. } = &mut batch;
+                    ranges.clear();
+                    for s in spans.iter() {
+                        if s.0.asked_ahead() {
+                            ranges.push((s.1, s.2));
+                        } else if ask_guarded && (waited_for_flights || settled_for_sweep) && s.0.is_guarded() {
+                            guarded_ranges.push((s.1, s.2));
+                        }
+                    }
+                }
+            } else if ask_guarded && (waited_for_flights || settled_for_sweep) {
+                for s in &batch.spans {
+                    if !s.0.asked_ahead() && s.0.is_guarded() {
+                        guarded_ranges.push((s.1, s.2));
+                    }
+                }
             }
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
             match asked_first {
                 // Begun beside the first steps: waited for here. Made again,
                 // whole, if flights were waited for or settled since (what
-                // they landed is title memory written); else only what it
-                // does not hold is asked: the ranges of the list of steps
-                // done on the card, which was made after it.
+                // they landed is title memory written) or the background task
+                // panicked; else only if `own` added/widened an asked-ahead
+                // range (`ask_first_all`/`ask_first` already asked every
+                // initial range in `batch.ranges`).
                 Some(first) => {
-                    first.wait();
+                    let ok = first.wait();
                     ASKED_FIRST[0].fetch_add(1, Ordering::Relaxed);
-                    if waited_for_flights || settled_for_sweep {
+                    if !ok || waited_for_flights || settled_for_sweep {
+                        if !ok && ask_guarded && guarded_ranges.is_empty() {
+                            for s in &batch.spans {
+                                if !s.0.asked_ahead() && s.0.is_guarded() {
+                                    guarded_ranges.push((s.1, s.2));
+                                }
+                            }
+                        }
                         ASKED_FIRST[1].fetch_add(1, Ordering::Relaxed);
                         if fast2 {
                             crate::watch::ask_once_all(&batch.ranges, &guarded_ranges);
                         } else {
                             crate::watch::ask_once(&batch.ranges);
                         }
-                    } else if crate::watch::ask_more(&batch.ranges) {
+                    } else if own_added_ahead && crate::watch::ask_more(&batch.ranges) {
                         ASKED_FIRST[2].fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -10239,6 +10283,46 @@ impl Batch {
         SPARE_BATCH.set(Some(self));
     }
 
+    /// Merges one list's `Step::Refresh` spans into [`Batch::spans`], returning
+    /// `true` if any `asked_ahead()` span was added or widened.
+    fn copy_spans_add(&mut self, list: &HostList) -> bool {
+        // (Most come several times on end.)
+        let mut last = (0, 0);
+        let mut added_ahead = false;
+        for step in &list.deferred().copies {
+            let Step::Refresh(shadow, address, len) = step else {
+                continue;
+            };
+            let (from, to) = (*address, *address + *len);
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            let at = if last.0 == key && key != 0 {
+                last.1
+            } else {
+                match self.spans_at.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(at) => *at.get(),
+                    std::collections::hash_map::Entry::Vacant(place) => {
+                        place.insert(self.spans.len());
+                        self.spans.push((shadow.clone(), from, to));
+                        if shadow.asked_ahead() {
+                            added_ahead = true;
+                        }
+                        self.spans.len() - 1
+                    }
+                }
+            };
+            last = (key, at);
+            let span = &mut self.spans[at];
+            let (nf, nt) = (span.1.min(from), span.2.max(to));
+            if nf != span.1 || nt != span.2 {
+                (span.1, span.2) = (nf, nt);
+                if shadow.asked_ahead() {
+                    added_ahead = true;
+                }
+            }
+        }
+        added_ahead
+    }
+
     /// Per copy that `runs` refresh, the span of all its refreshes, into
     /// [`Batch::spans`]: the submission's one asking asks about those
     /// ([`crate::watch::ask_once`]), and behind flights those of copies
@@ -10248,31 +10332,8 @@ impl Batch {
     fn copy_spans(&mut self, runs: &[&HostList]) {
         self.spans.clear();
         self.spans_at.clear();
-        // (Most come several times on end.)
-        let mut last = (0, 0);
         for list in runs {
-            for step in &list.deferred().copies {
-                let Step::Refresh(shadow, address, len) = step else {
-                    continue;
-                };
-                let (from, to) = (*address, *address + *len);
-                let key = std::sync::Arc::as_ptr(shadow) as usize;
-                let at = if last.0 == key && key != 0 {
-                    last.1
-                } else {
-                    match self.spans_at.entry(key) {
-                        std::collections::hash_map::Entry::Occupied(at) => *at.get(),
-                        std::collections::hash_map::Entry::Vacant(place) => {
-                            place.insert(self.spans.len());
-                            self.spans.push((shadow.clone(), from, to));
-                            self.spans.len() - 1
-                        }
-                    }
-                };
-                last = (key, at);
-                let span = &mut self.spans[at];
-                (span.1, span.2) = (span.1.min(from), span.2.max(to));
-            }
+            self.copy_spans_add(list);
         }
     }
 

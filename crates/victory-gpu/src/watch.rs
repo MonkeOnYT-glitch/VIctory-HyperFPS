@@ -813,6 +813,7 @@ pub(crate) fn ask_once_all(ranges: &[(usize, usize)], guarded: &[(usize, usize)]
         .iter()
         .filter(|r| r.0 < r.1 && !published(r.0, r.1))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .filter(|&(first, last)| !owned(first, last))
         .collect();
     ww.sort_unstable();
     let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ww.len());
@@ -864,7 +865,17 @@ pub(crate) fn ask_once_all(ranges: &[(usize, usize)], guarded: &[(usize, usize)]
         return;
     }
 
-    let _all = Asking::hold_all();
+    // Hold only the page ranges we are actually asking about (`hold_pages`),
+    // so concurrent descriptor-heap sync (`begin_sync_heaps`) and texture
+    // refreshes on unrelated memory are never serialized behind us.
+    let mut hold_ranges: Vec<(usize, usize)> = Vec::with_capacity(groups.len() + gspans.len());
+    for &(lo, hi) in &groups {
+        let first = merged[lo].0;
+        let last = merged[lo..hi].iter().map(|p| p.1).max().unwrap_or(first);
+        hold_ranges.push((first, last));
+    }
+    hold_ranges.extend_from_slice(&gspans);
+    let _held = Askings::hold_or_all(self::merged(hold_ranges));
     let mut ahead: Vec<(usize, usize)> = Vec::with_capacity(groups.len() + gspans.len());
     let mut written: Vec<(usize, u16)> = Vec::new();
 
@@ -887,12 +898,32 @@ pub(crate) fn ask_once_all(ranges: &[(usize, usize)], guarded: &[(usize, usize)]
     }
 
     let mut guarded_written: Vec<usize> = Vec::new();
-    for (first, last) in gspans {
-        if let Some(pages) = guard(first * PAGE, last * PAGE) {
-            ahead.push((first, last));
-            for p in pages {
-                written.push((p, WHOLE));
-                guarded_written.push(p);
+    if guards_shard() && gspans.len() >= 4 {
+        let slots: Vec<Mutex<Option<(usize, usize, Vec<usize>)>>> =
+            (0..gspans.len()).map(|_| Mutex::new(None)).collect();
+        crate::land::each_under(gspans.len(), &|idx| {
+            let (first, last) = gspans[idx];
+            if let Some(pages) = guard(first * PAGE, last * PAGE) {
+                *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some((first, last, pages));
+            }
+        });
+        for slot in slots {
+            if let Some((first, last, pages)) = slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                ahead.push((first, last));
+                for p in pages {
+                    written.push((p, WHOLE));
+                    guarded_written.push(p);
+                }
+            }
+        }
+    } else {
+        for (first, last) in gspans {
+            if let Some(pages) = guard(first * PAGE, last * PAGE) {
+                ahead.push((first, last));
+                for p in pages {
+                    written.push((p, WHOLE));
+                    guarded_written.push(p);
+                }
             }
         }
     }
@@ -939,32 +970,34 @@ pub(crate) fn first() -> bool {
     *ON.get_or_init(|| once() && std::env::var_os("VICTORY_ASK_FIRST").is_some_and(|v| v == "1"))
 }
 
-/// A submission's one asking, begun by [`ask_first`]: whether it is made.
-pub(crate) struct AskedFirst(std::sync::Arc<(Mutex<bool>, Condvar)>);
+/// A submission's one asking, begun by [`ask_first`]: whether it is made
+/// (`Some(true)` completed normally, `Some(false)` panicked).
+pub(crate) struct AskedFirst(std::sync::Arc<(Mutex<Option<bool>>, Condvar)>);
 
 impl AskedFirst {
-    /// Until that asking is made (or has given up: [`ask_more`] finds out).
-    pub(crate) fn wait(self) {
+    /// Until that asking is made; returns `true` if it finished without panicking.
+    pub(crate) fn wait(self) -> bool {
         let done = &*self.0;
         let mut made = done.0.lock().unwrap_or_else(|e| e.into_inner());
-        while !*made {
+        while made.is_none() {
             made = done.1.wait(made).unwrap_or_else(|e| e.into_inner());
         }
+        made.unwrap_or(false)
     }
 }
 
-/// [`ask_once`] of `ranges`, begun on the thread kept for it ([`first`]);
-/// here and now if there is no such thread.
-pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
+/// Runs `work` on the dedicated `victory-ask` thread ([`first`]); inline if
+/// the thread could not be spawned.
+fn ask_first_run(work: impl FnOnce() + Send + 'static) -> AskedFirst {
     type Job = Box<dyn FnOnce() + Send>;
     static THREAD: std::sync::OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = std::sync::OnceLock::new();
-    let done = std::sync::Arc::new((Mutex::new(false), Condvar::new()));
+    let done = std::sync::Arc::new((Mutex::new(None), Condvar::new()));
     let told = done.clone();
     let job: Job = Box::new(move || {
         // (However it ends, the submission that waits goes on: where no
         // asking stands it makes its own.)
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask_once(&ranges)));
-        *told.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_ok();
+        *told.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(ok);
         told.1.notify_all();
     });
     let thread = THREAD.get_or_init(|| {
@@ -992,6 +1025,18 @@ pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
         None => job(),
     }
     AskedFirst(done)
+}
+
+/// [`ask_once`] of `ranges`, begun on the thread kept for it ([`first`]);
+/// here and now if there is no such thread.
+pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
+    ask_first_run(move || ask_once(&ranges))
+}
+
+/// Parallel [`ask_once_all`] of write-watched `ranges` and `GUARDED` spans,
+/// begun on the thread kept for it ([`first`]).
+pub(crate) fn ask_first_all(ranges: Vec<(usize, usize)>, guarded: Vec<(usize, usize)>) -> AskedFirst {
+    ask_first_run(move || ask_once_all(&ranges, &guarded))
 }
 
 /// After [`ask_first`] was waited for: asks about what of `ranges` the

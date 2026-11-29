@@ -823,8 +823,11 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.earlier.clear();
         list.gate.clear();
     }
+    // Do not count Reset itself as a title call (nor flush/leave-mesh on a
+    // recording about to be discarded), or `HostList::still_left_open`
+    // (`VICTORY_FRESH_OPEN`) will always see `title_calls` bumped by 1.
     #[cfg(windows)]
-    with_state(this, |host, state| {
+    with_state_on(host_list_held(this), this, |host, state| {
         host.reset();
         state.reset(pipeline);
     });

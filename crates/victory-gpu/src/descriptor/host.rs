@@ -4122,7 +4122,7 @@ impl HostHeap {
         LIST_VIEWS.with(|views| {
             let mut views = views.borrow_mut();
             if views.is_none() {
-                *views = Some(ListViews::new()?);
+                *views = take_list_views().or_else(ListViews::new);
             }
             let views = views.as_mut()?;
             if views.recording != recording {
@@ -8731,12 +8731,41 @@ struct ListView {
 /// frame waits for last (timeline waits-2: 24 of 65 ms). Here a list makes a
 /// view once, as it makes a table once (`crate::draw::State::tables`), and
 /// copies its descriptor.
-struct ListViews {
+pub(crate) struct ListViews {
     recording: u64,
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
     made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+}
+
+// SAFETY: ID3D12DescriptorHeap is free-threaded, and each `ListViews` instance
+// is owned exclusively by one `Recording` (or one thread-local) at any moment.
+unsafe impl Send for ListViews {}
+
+static LIST_VIEWS_POOL: Mutex<Vec<ListViews>> = Mutex::new(Vec::new());
+
+/// Takes a pooled [`ListViews`] for a recording, if one is ready.
+pub(crate) fn take_list_views() -> Option<ListViews> {
+    LIST_VIEWS_POOL.lock().unwrap_or_else(|e| e.into_inner()).pop()
+}
+
+/// Clears and returns a [`ListViews`] to the pool (dropping held resource
+/// references outside the pool lock).
+pub(crate) fn give_list_views(mut views: ListViews) {
+    views.recording = 0;
+    views.made.clear();
+    let mut pool = LIST_VIEWS_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() < 32 {
+        pool.push(views);
+    }
+}
+
+/// Swaps `views` into this thread's `LIST_VIEWS` slot, returning whatever was
+/// there before. Used by `VICTORY_THIN` recordings so cached descriptors stay
+/// attached to the recording across chunks and worker threads.
+pub(crate) fn swap_list_views(views: Option<ListViews>) -> Option<ListViews> {
+    LIST_VIEWS.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), views))
 }
 
 impl ListViews {

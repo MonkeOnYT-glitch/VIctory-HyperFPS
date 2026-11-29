@@ -3466,6 +3466,47 @@ impl State {
         }
         let mut refused = 0;
         let baking = crate::texture::BAKING.get();
+        let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
+        let frame_pass = !required && !baking && sync.is_none();
+        // Prevent concurrent `VICTORY_THIN` translation threads from piling
+        // into the non-bake texture pass at the same time and stalling each
+        // other on the texture queue lock.
+        static FRAME_PASS_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        struct FramePassGuard(bool);
+        impl Drop for FramePassGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    FRAME_PASS_ACTIVE.store(false, Ordering::Release);
+                }
+            }
+        }
+        let _frame_pass_guard = if frame_pass {
+            if FRAME_PASS_ACTIVE
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                return false;
+            }
+            FramePassGuard(true)
+        } else {
+            FramePassGuard(false)
+        };
+        let pressured = crate::residency::pressured();
+        static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
+        let vram_budget = memory.map(|[budget, ..]| budget);
+        let cap_opt = if frame_pass { texspk_pass_ms() } else { None };
+        if let Some(base_cap) = cap_opt {
+            if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
+                PASS_FRAME_NANOS.store(0, Ordering::Relaxed);
+            }
+            // Bail out BEFORE scanning and sorting the texture queue (`before(0..2)`)
+            // when this frame's texture-pass time budget is already exhausted.
+            let max_cap = texspk_cap_ms(base_cap, vram_budget, room, pressured, catchup && room && !pressured);
+            if PASS_FRAME_NANOS.load(Ordering::Relaxed) >= max_cap.saturating_mul(1_000_000) {
+                return false;
+            }
+        }
         before(0, || {
             // Room again: the slots held back while the card was full are
             // due now (`full_card_pass`).
@@ -3493,7 +3534,6 @@ impl State {
         if room {
             before(0, || host.texture_slots_waiting(frame));
         }
-        let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
         // (And what the queue knew of each, `known`: see `Tells`.)
         let (mut due, mut known, census) =
             before(2, || host.texture_slots_due_known(frame, if baking { 1 << 16 } else { 4096 }));
@@ -3553,9 +3593,6 @@ impl State {
         // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
         // surfaces at 192 MB a frame) gets three times the bytes and the time until it
         // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
-        static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
-        let pressured = crate::residency::pressured();
         let catchup_active = catchup && on_time >= 1024 && room && !pressured;
         let (per_frame, span) = if catchup_active { (per_frame * 3, span * 3) } else { (per_frame, span) };
         // A run made early (`State::early_textures`) has a budget of its
@@ -3584,20 +3621,16 @@ impl State {
         // A frame's runs of the pass (its own and the early ones, not those
         // before a bake) within `VICTORY_TEXSPK_PASS_MS` together
         // ([`texspk_pass_ms`]).
-        let frame_pass = !required && !baking && sync.is_none();
-        let vram_budget = memory.map(|[budget, ..]| budget);
-        let span = match texspk_pass_ms() {
-            Some(cap) if frame_pass => {
-                if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
-                    PASS_FRAME_NANOS.store(0, Ordering::Relaxed);
-                }
-                let cap = texspk_cap_ms(cap, vram_budget, room, pressured, catchup_active);
-                pass_span_left(span, cap, PASS_FRAME_NANOS.load(Ordering::Relaxed))
-            }
-            _ => span,
-        };
         let began = std::time::Instant::now();
-        HEAP_TEXTURE_REST[7].fetch_add(began.duration_since(entered).as_nanos() as u64, Ordering::Relaxed);
+        let prep_elapsed = began.duration_since(entered);
+        let span = match cap_opt {
+            Some(cap) => {
+                let cap = texspk_cap_ms(cap, vram_budget, room, pressured, catchup_active);
+                pass_span_left(span, cap, PASS_FRAME_NANOS.load(Ordering::Relaxed)).saturating_sub(prep_elapsed)
+            }
+            None => span,
+        };
+        HEAP_TEXTURE_REST[7].fetch_add(prep_elapsed.as_nanos() as u64, Ordering::Relaxed);
         // The frame's pass, the early one, or the one before a bake.
         let kind = match PASS_BUDGET.get() {
             None => 0,
@@ -3609,6 +3642,7 @@ impl State {
             BAKE_SERVED.store(0, Ordering::Relaxed);
         }
         let mut served = true;
+        let mut rechecks = 0u32;
         let mut tells = Tells { host, told: Vec::with_capacity(Tells::BATCH) };
         use crate::descriptor::host::Told;
         for ((index, write), knew) in due.into_iter().zip(known) {
@@ -3660,6 +3694,16 @@ impl State {
                 _ => rest(0, || host.texture_slot_checked(index)),
             };
             if let Some((at, len, print, looks, uploaded)) = checked {
+                if frame_pass {
+                    rechecks += 1;
+                    // Cap speculative blind-write rechecks during frame passes so
+                    // already-uploaded textures cannot cause streaming hitches.
+                    // (`Due::ordered` puts all `again` and `fresh` slots ahead of rechecks.)
+                    if rechecks > 128 || (rechecks > 16 && began.elapsed().saturating_mul(2) > span) {
+                        served = false;
+                        break;
+                    }
+                }
                 let looked = timed(0, || crate::texture::fingerprint(at, len));
                 if looked == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
@@ -4083,8 +4127,8 @@ impl State {
         let took = began.elapsed().as_nanos() as u64;
         HEAP_TEXTURE_NANOS[4].fetch_add(took, Ordering::Relaxed);
         HEAP_TEXTURE_PASSES[3 + kind].fetch_add(took, Ordering::Relaxed);
-        if frame_pass && texspk_pass_ms().is_some() {
-            PASS_FRAME_NANOS.fetch_add(took, Ordering::Relaxed);
+        if cap_opt.is_some() {
+            PASS_FRAME_NANOS.fetch_add(entered.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         served
     }

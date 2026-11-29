@@ -1370,10 +1370,22 @@ pub(crate) fn take_movie_plane(frame: u64) -> bool {
     take_movie_plane_at(frame, crate::host::now_ms())
 }
 
+/// `VICTORY_DISABLE_MOVIE_GATE=1`: never hold frame generation off for Bink
+/// movie planes (prevents mid-gameplay DLSS FG teardowns/restarts when an
+/// in-world video stays open).
+fn disable_movie_gate() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("VICTORY_DISABLE_MOVIE_GATE").is_some_and(|v| v == "1"))
+}
+
 /// The same decision with the clock passed in, so a test can expire the wall
 /// part without waiting. The caller at the title's Present passes its own
 /// `now_ms`; the async worker uses the result already taken.
 fn take_movie_plane_at(frame: u64, now_ms: u64) -> bool {
+    if disable_movie_gate() {
+        MOVIE_PLANE_MISSES.fetch_add(1, Relaxed);
+        return false;
+    }
     let active = (frame <= MOVIE_PLANE_UNTIL_FRAME.load(Acquire)
         || (frame <= BINK_IDLE_UNTIL_FRAME.load(Acquire)
             && now_ms <= BINK_IDLE_UNTIL_MS.load(Acquire)))
@@ -1400,8 +1412,9 @@ fn scene_upscaled_lately() -> bool {
 }
 
 /// How recent an upscaling of the scene keeps the movie gate open ([`scene_upscaled_lately`]):
-/// a few frames at the slowest rates the title plays at.
-const SCENE_UPSCALED_MS: u64 = 250;
+/// wide enough that a brief streaming or pipeline-compile hitch never tears down and
+/// re-initialises DLSS Frame Generation mid-gameplay.
+const SCENE_UPSCALED_MS: u64 = 2_000;
 
 /// A texture frame generation reads at the present, and the state it is in
 /// then: a title texture's host copy (in the state the lists submitted so

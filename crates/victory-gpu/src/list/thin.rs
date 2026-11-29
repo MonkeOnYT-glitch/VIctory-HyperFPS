@@ -38,7 +38,7 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
 /// Words after which a stream is handed to the translating threads.
-const CHUNK: usize = 1024;
+const CHUNK: usize = 2048;
 
 /// Whether list calls are only written down (`VICTORY_THIN=1`; needs the line
 /// of submissions, which it turns on).
@@ -298,6 +298,9 @@ struct Inner {
     translated: u64,
     /// Threads waiting in [`Recording::caught_up`].
     waiters: u32,
+    /// Cached descriptors built for this recording so switching chunks or
+    /// worker threads never wipes `LIST_VIEWS`.
+    views: Option<crate::descriptor::host::ListViews>,
 }
 
 impl Recording {
@@ -331,7 +334,7 @@ impl Recording {
     /// Translates what there is.
     fn run(&self) {
         loop {
-            let (chunk, back) = {
+            let (chunk, back, views) = {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
@@ -340,10 +343,11 @@ impl Recording {
                 if inner.back == 0 {
                     inner.back = back_list(self.kind) as usize;
                 }
-                (chunk, inner.back as This)
+                let views = inner.views.take();
+                (chunk, inner.back as This, views)
             };
-            let closed = self.translate_on(back, &chunk);
-            self.translated(chunk, closed, true);
+            let (closed, views) = self.translate_on(back, &chunk, views);
+            self.translated(chunk, closed, true, views);
         }
     }
 
@@ -361,31 +365,68 @@ impl Recording {
     /// Translates `words` here: nothing of it is handed over nor being
     /// translated elsewhere ([`Front::here`]).
     fn translate_one(&self, words: Vec<u64>) {
-        let back = {
+        let (back, views) = {
             let mut inner = held(&self.inner);
             if inner.back == 0 {
                 inner.back = back_list(self.kind) as usize;
             }
-            inner.back as This
+            (inner.back as This, inner.views.take())
         };
-        let closed = self.translate_on(back, &words);
-        self.translated(words, closed, false);
+        let (closed, views) = self.translate_on(back, &words, views);
+        self.translated(words, closed, false, views);
     }
 
-    /// [`translate`] of a stream, counted; whether it closed the list.
-    fn translate_on(&self, back: This, stream: &[u64]) -> bool {
+    /// [`translate`] of a stream, counted; whether it closed the list and the
+    /// recording's cached descriptor views (`ListViews`).
+    fn translate_on(
+        &self,
+        back: This,
+        stream: &[u64],
+        views: Option<crate::descriptor::host::ListViews>,
+    ) -> (bool, Option<crate::descriptor::host::ListViews>) {
+        struct ViewsScope {
+            prev: Option<crate::descriptor::host::ListViews>,
+            active: bool,
+        }
+        impl ViewsScope {
+            fn enter(views: Option<crate::descriptor::host::ListViews>) -> Self {
+                let prev = crate::descriptor::host::swap_list_views(views);
+                Self { prev, active: true }
+            }
+            fn leave(mut self) -> Option<crate::descriptor::host::ListViews> {
+                self.active = false;
+                crate::descriptor::host::swap_list_views(self.prev.take())
+            }
+        }
+        impl Drop for ViewsScope {
+            fn drop(&mut self) {
+                if self.active
+                    && let Some(abandoned) = crate::descriptor::host::swap_list_views(self.prev.take())
+                {
+                    crate::descriptor::host::give_list_views(abandoned);
+                }
+            }
+        }
+        let scope = ViewsScope::enter(views);
         let began = std::time::Instant::now();
         #[cfg(not(test))]
         let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire));
         #[cfg(test)]
         let (calls, closed) = tests::translate(back, stream);
+        let views = scope.leave();
         STATS[0].fetch_add(calls, Relaxed);
         STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-        closed
+        (closed, views)
     }
 
     /// A stream is translated (`handed`: one that was handed over).
-    fn translated(&self, chunk: Vec<u64>, closed: bool, handed: bool) {
+    fn translated(
+        &self,
+        chunk: Vec<u64>,
+        closed: bool,
+        handed: bool,
+        views: Option<crate::descriptor::host::ListViews>,
+    ) {
         let mut inner = held(&self.inner);
         inner.kept.push(chunk);
         if handed {
@@ -397,16 +438,25 @@ impl Recording {
         if closed {
             inner.closed = true;
             let kept = std::mem::take(&mut inner.kept);
+            let old_views = inner.views.take();
             self.done.store(true, Release);
             self.moved.notify_all();
             drop(inner);
             give_back(kept);
+            if let Some(v) = views {
+                crate::descriptor::host::give_list_views(v);
+            }
+            if let Some(v) = old_views {
+                crate::descriptor::host::give_list_views(v);
+            }
             STATS[2].fetch_add(1, Relaxed);
             // (Not in the tests, which have no line.)
             #[cfg(test)]
             let _ = crate::queue::line_moved;
             #[cfg(not(test))]
             crate::queue::line_moved();
+        } else {
+            inner.views = views;
         }
     }
 }
@@ -415,6 +465,9 @@ impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
         give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
+        if let Some(v) = inner.views.take() {
+            crate::descriptor::host::give_list_views(v);
+        }
         if inner.back != 0 {
             if !inner.closed {
                 // Left in the middle.
@@ -457,7 +510,7 @@ fn back_list(kind: u32) -> This {
 
 fn start() {
     let default_threads = std::thread::available_parallelism()
-        .map_or(4, |n| (n.get() / 3).clamp(2, 8));
+        .map_or(6, |n| (n.get() / 2).clamp(2, 8));
     let threads = std::env::var("VICTORY_THIN_THREADS")
         .ok()
         .and_then(|v| v.trim().parse().ok())
