@@ -5018,7 +5018,7 @@ impl Shadow {
             };
             // (Not on the threads of `wide`: the thread that waits there
             // takes whatever work comes, and a landing's takes the lock.)
-            if stale.len() > 2 && under_wide() {
+            if stale.len() >= 2 && under_wide() {
                 crate::land::each_under(stale.len(), &one);
             } else {
                 (0..stale.len()).for_each(one);
@@ -5132,6 +5132,28 @@ impl Shadow {
                 // Whole words go up as pairs, all of them in one
                 // dispatch: only what is a copy of its own counts.
                 let words_under = crate::host::words_under();
+                let upcheck = crate::host::upcheck::on();
+                // A single `<= 64 KiB` page can contain at most `n / 256 + 1`
+                // non-short (`> 256` byte) runs. When `left` has comfortable
+                // headroom for all concurrent workers, fuse the AVX2 compare
+                // and in-place `held` update into one pass (skipping tens of
+                // thousands of tiny `copy_from_slice` loops per frame).
+                let safe_margin = ((n / 256 + 2) * 8) as i64;
+                if words_under && !upcheck && at.is_multiple_of(4) && left.load(Ordering::Relaxed) >= safe_margin {
+                    let runs = word_runs_and_update(lo, title, held);
+                    let mut copies = 0i64;
+                    let mut bytes = 0u64;
+                    for &(r, m) in &runs {
+                        if !crate::host::goes_as_words(at + r, m) {
+                            copies += 1;
+                        }
+                        bytes += m as u64;
+                    }
+                    if copies > 0 {
+                        left.fetch_sub(copies, Ordering::Relaxed);
+                    }
+                    return Ok(Some((runs, bytes)));
+                }
                 let runs = if words_under { word_runs(lo, title, held) } else { changed_runs(title, held) };
                 let copies = if words_under {
                     runs.iter().filter(|&&(r, m)| !crate::host::goes_as_words(at + r, m)).count() as i64
@@ -5141,7 +5163,7 @@ impl Shadow {
                 if copies > 0 && left.fetch_sub(copies, Ordering::Relaxed) < copies {
                     return Err(());
                 }
-                let was = (!runs.is_empty() && crate::host::upcheck::on()).then(|| held.to_vec());
+                let was = (!runs.is_empty() && upcheck).then(|| held.to_vec());
                 let mut bytes = 0u64;
                 for &(r, m) in &runs {
                     held[r..r + m].copy_from_slice(&title[r..r + m]);
@@ -5179,30 +5201,32 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        let mut busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .copied()
-            .filter(|&(a, e)| a < to && e > from)
-            .collect();
-        if !busy.is_empty() {
-            // Around ranges shaders are writing: the gaps, each as below
-            // (in the world most submissions have such ranges; copying the
-            // gaps whole cost ~1 s per frame).
-            busy.sort_unstable();
-            let (mut at, mut bytes) = (from, 0);
-            for (a, e) in busy {
-                if a > at {
-                    bytes += self.update_free(at, a);
+        if self.has_pending.load(Ordering::Acquire) {
+            let mut busy: Vec<(usize, usize)> = self
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .copied()
+                .filter(|&(a, e)| a < to && e > from)
+                .collect();
+            if !busy.is_empty() {
+                // Around ranges shaders are writing: the gaps, each as below
+                // (in the world most submissions have such ranges; copying the
+                // gaps whole cost ~1 s per frame).
+                busy.sort_unstable();
+                let (mut at, mut bytes) = (from, 0);
+                for (a, e) in busy {
+                    if a > at {
+                        bytes += self.update_free(at, a);
+                    }
+                    at = at.max(e);
                 }
-                at = at.max(e);
+                if at < to {
+                    bytes += self.update_free(at, to);
+                }
+                return bytes;
             }
-            if at < to {
-                bytes += self.update_free(at, to);
-            }
-            return bytes;
         }
         self.update_free(from, to)
     }
@@ -5430,8 +5454,8 @@ impl Shadow {
     /// they are long: the big heap's copy has some 4 MB of them in each of
     /// 14 refreshes a frame, on one thread while the others had nothing.
     fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
-        const LONG: usize = 1 << 20;
-        const PART: usize = 256 << 10;
+        const LONG: usize = 512 << 10;
+        const PART: usize = 128 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
         if bytes < LONG || !crate::watch::light() {
             for (from, to, known) in runs {

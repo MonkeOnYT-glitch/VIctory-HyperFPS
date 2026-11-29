@@ -3534,9 +3534,23 @@ impl State {
         if room {
             before(0, || host.texture_slots_waiting(frame));
         }
+        // Cap total speculative blind-write rechecks per frame so later frame
+        // passes only scan/upload `again` and `fresh` textures (skipping all
+        // thousands of already-uploaded recheck slots in `collect_due_and_census`).
+        static PASS_RECHECK_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+        static PASS_RECHECK_DONE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let max_rechecks = if frame_pass {
+            if PASS_RECHECK_FRAME.swap(frame, Ordering::Relaxed) != frame {
+                PASS_RECHECK_DONE.store(0, Ordering::Relaxed);
+            }
+            128usize.saturating_sub(PASS_RECHECK_DONE.load(Ordering::Relaxed) as usize)
+        } else {
+            usize::MAX
+        };
         // (And what the queue knew of each, `known`: see `Tells`.)
-        let (mut due, mut known, census) =
-            before(2, || host.texture_slots_due_known(frame, if baking { 1 << 16 } else { 4096 }));
+        let (mut due, mut known, census) = before(2, || {
+            host.texture_slots_due_known_capped(frame, if baking { 1 << 16 } else { 4096 }, max_rechecks)
+        });
         // (Those that are due later after all that are due.)
         let on_time = due.len();
         if baking {
@@ -4127,6 +4141,9 @@ impl State {
         let took = began.elapsed().as_nanos() as u64;
         HEAP_TEXTURE_NANOS[4].fetch_add(took, Ordering::Relaxed);
         HEAP_TEXTURE_PASSES[3 + kind].fetch_add(took, Ordering::Relaxed);
+        if frame_pass && rechecks > 0 {
+            PASS_RECHECK_DONE.fetch_add(rechecks, Ordering::Relaxed);
+        }
         if cap_opt.is_some() {
             PASS_FRAME_NANOS.fetch_add(entered.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }

@@ -879,44 +879,66 @@ pub(crate) fn ask_once_all(ranges: &[(usize, usize)], guarded: &[(usize, usize)]
     let mut ahead: Vec<(usize, usize)> = Vec::with_capacity(groups.len() + gspans.len());
     let mut written: Vec<(usize, u16)> = Vec::new();
 
-    if groups.len() >= 2 {
-        let slots: Vec<Mutex<(Vec<(usize, usize)>, Vec<(usize, u16)>)>> =
-            (0..groups.len()).map(|_| Mutex::new((Vec::new(), Vec::new()))).collect();
-        crate::land::each_under(groups.len(), &|idx| {
-            let (lo, hi) = groups[idx];
-            let (mut a, mut w) = (Vec::new(), Vec::new());
-            ask_run_any(&merged[lo..hi], &mut a, &mut w);
-            *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = (a, w);
-        });
-        for slot in slots {
-            let (a, w) = slot.into_inner().unwrap_or_else(|e| e.into_inner());
-            ahead.extend(a);
-            written.extend(w);
-        }
-    } else if let Some(&(lo, hi)) = groups.first() {
-        ask_run_any(&merged[lo..hi], &mut ahead, &mut written);
-    }
-
     let mut guarded_written: Vec<usize> = Vec::new();
-    if guards_shard() && gspans.len() >= 4 {
-        let slots: Vec<Mutex<Option<(usize, usize, Vec<usize>)>>> =
-            (0..gspans.len()).map(|_| Mutex::new(None)).collect();
-        crate::land::each_under(gspans.len(), &|idx| {
-            let (first, last) = gspans[idx];
-            if let Some(pages) = guard(first * PAGE, last * PAGE) {
-                *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some((first, last, pages));
+    let n_groups = groups.len();
+    let total_parallel = n_groups + if guards_shard() { gspans.len() } else { 0 };
+    if total_parallel >= 2 && guards_shard() && !gspans.is_empty() {
+        // Unified single-pass parallel dispatch over BOTH write-watch groups
+        // and sharded guarded spans — eliminates the barrier between them and
+        // parallelizes small mixed batches (e.g. 1 group + 2 guarded spans).
+        enum AskResult {
+            None,
+            Ww(Vec<(usize, usize)>, Vec<(usize, u16)>),
+            Guarded(usize, usize, Vec<usize>),
+        }
+        let slots: Vec<Mutex<AskResult>> = (0..total_parallel).map(|_| Mutex::new(AskResult::None)).collect();
+        crate::land::each_under(total_parallel, &|idx| {
+            if idx < n_groups {
+                let (lo, hi) = groups[idx];
+                let (mut a, mut w) = (Vec::new(), Vec::new());
+                ask_run_any(&merged[lo..hi], &mut a, &mut w);
+                *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = AskResult::Ww(a, w);
+            } else {
+                let (first, last) = gspans[idx - n_groups];
+                if let Some(pages) = guard(first * PAGE, last * PAGE) {
+                    *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = AskResult::Guarded(first, last, pages);
+                }
             }
         });
         for slot in slots {
-            if let Some((first, last, pages)) = slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
-                ahead.push((first, last));
-                for p in pages {
-                    written.push((p, WHOLE));
-                    guarded_written.push(p);
+            match slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                AskResult::None => {}
+                AskResult::Ww(a, w) => {
+                    ahead.extend(a);
+                    written.extend(w);
+                }
+                AskResult::Guarded(first, last, pages) => {
+                    ahead.push((first, last));
+                    for p in pages {
+                        written.push((p, WHOLE));
+                        guarded_written.push(p);
+                    }
                 }
             }
         }
     } else {
+        if groups.len() >= 2 {
+            let slots: Vec<Mutex<(Vec<(usize, usize)>, Vec<(usize, u16)>)>> =
+                (0..groups.len()).map(|_| Mutex::new((Vec::new(), Vec::new()))).collect();
+            crate::land::each_under(groups.len(), &|idx| {
+                let (lo, hi) = groups[idx];
+                let (mut a, mut w) = (Vec::new(), Vec::new());
+                ask_run_any(&merged[lo..hi], &mut a, &mut w);
+                *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = (a, w);
+            });
+            for slot in slots {
+                let (a, w) = slot.into_inner().unwrap_or_else(|e| e.into_inner());
+                ahead.extend(a);
+                written.extend(w);
+            }
+        } else if let Some(&(lo, hi)) = groups.first() {
+            ask_run_any(&merged[lo..hi], &mut ahead, &mut written);
+        }
         for (first, last) in gspans {
             if let Some(pages) = guard(first * PAGE, last * PAGE) {
                 ahead.push((first, last));

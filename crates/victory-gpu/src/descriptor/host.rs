@@ -1417,6 +1417,41 @@ impl TextureQueue {
         c
     }
 
+    /// Like [`collect_due_and_census`], but skips `self.checked` hash lookups
+    /// during the full queue scan (deferred until after truncation to
+    /// `max_rechecks`), and skips pushing `recheck` entries altogether when
+    /// `!include_recheck`.
+    fn collect_due_and_census_fast(&self, frame: u64, due: &mut Due, include_recheck: bool) -> [u64; 6] {
+        let mut c = [self.entries.len() as u64, 0, 0, 0, 0, 0];
+        for e in &self.entries {
+            let mapped = e.flags & FLAG_MAPPED != 0;
+            let again = e.flags & FLAG_CHECKED != 0;
+            if mapped {
+                c[3] += 1;
+            } else if again {
+                c[5] += 1;
+            } else if e.looks > 0 {
+                c[2] += 1;
+            }
+            if e.due <= frame {
+                c[1] += 1;
+                if !again {
+                    c[4] = c[4].max(frame.saturating_sub(e.written));
+                }
+                if again {
+                    if include_recheck {
+                        due.recheck.push((e.index, e.write, NO_CHECKED));
+                    }
+                } else if e.looks > 0 || mapped {
+                    due.again.push((e.index, e.write));
+                } else {
+                    due.fresh.push((e.index, e.write));
+                }
+            }
+        }
+        c
+    }
+
     #[cfg(test)]
     fn due_and_census(&self, frame: u64) -> (Due, [u64; 6]) {
         let mut due = Due::default();
@@ -1517,8 +1552,15 @@ impl Due {
     /// 2. `fresh` (never uploaded yet, currently showing stand-in), newest & oldest interleaved.
     /// 3. `recheck` (already uploaded whole, speculative fingerprint re-scans), newest first.
     fn ordered(self, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
+        let (order, known, _) = self.ordered_capped(max, usize::MAX);
+        (order, known)
+    }
+
+    /// Like [`Due::ordered`], capping speculative `recheck` entries to at most
+    /// `max_rechecks` and returning the start index of `recheck` entries in `order`.
+    fn ordered_capped(self, max: usize, max_rechecks: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, usize) {
         if max == 0 {
-            return (Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new(), 0);
         }
         let Due { mut again, mut fresh, mut recheck, checked } = self;
         // 1. Partially mapped or retried slots (newest write first).
@@ -1527,7 +1569,7 @@ impl Due {
             again.truncate(max);
         }
         again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
-        let cap = (again.len() + fresh.len() + recheck.len()).min(max);
+        let cap = (again.len() + fresh.len() + recheck.len().min(max_rechecks)).min(max);
         let mut order: Vec<(u32, u64)> = Vec::with_capacity(cap);
         let mut known: Vec<Option<Checked>> = Vec::with_capacity(cap);
         order.extend(again);
@@ -1567,9 +1609,10 @@ impl Due {
                 }
             }
         }
-        known.resize(order.len(), None);
+        let recheck_start = order.len();
+        known.resize(recheck_start, None);
         // 3. Periodic blind-write fingerprint rechecks only use remaining budget.
-        let need = max - order.len();
+        let need = (max - recheck_start).min(max_rechecks);
         if need > 0 && !recheck.is_empty() {
             if recheck.len() > need {
                 recheck.select_nth_unstable_by_key(need, |e| std::cmp::Reverse(e.1));
@@ -1581,7 +1624,7 @@ impl Due {
                 known.push((checked_pos != NO_CHECKED).then(|| checked[checked_pos as usize]));
             }
         }
-        (order, known)
+        (order, known, recheck_start)
     }
 }
 
@@ -2794,21 +2837,59 @@ impl HostHeap {
     /// the lock (the pass asked it slot by slot, under the lock each time);
     /// and the queue's counts ([`TextureQueue::census`]).
     pub(crate) fn texture_slots_due_known(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, [u64; 6]) {
+        self.texture_slots_due_known_capped(frame, max, usize::MAX)
+    }
+
+    /// Like [`HostHeap::texture_slots_due_known`], capping speculative
+    /// `recheck` entries to `max_rechecks` and deferring `self.checked` hash
+    /// lookups until after truncation so the queue lock is not held for
+    /// thousands of discarded recheck slots.
+    pub(crate) fn texture_slots_due_known_capped(
+        &self,
+        frame: u64,
+        max: usize,
+        max_rechecks: usize,
+    ) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, [u64; 6]) {
         if max == 0 {
             let census = self.queue(super::queue_site::DUE).census(frame);
             return (Vec::new(), Vec::new(), census);
         }
         let hints = self.due_hints.each_ref().map(|h| h.load(Ordering::Relaxed));
-        let mut due = Due::with_capacity(hints[0], hints[1], hints[2]);
+        if max_rechecks == usize::MAX {
+            let mut due = Due::with_capacity(hints[0], hints[1], hints[2]);
+            let census = {
+                let textures = self.queue(super::queue_site::DUE);
+                textures.collect_due_and_census(frame, &mut due)
+            };
+            let next_hint = |n: usize| if n == 0 { 0 } else { n.saturating_add((n >> 3).max(16)) };
+            self.due_hints[0].store(next_hint(due.again.len()), Ordering::Relaxed);
+            self.due_hints[1].store(next_hint(due.fresh.len()), Ordering::Relaxed);
+            self.due_hints[2].store(next_hint(due.checked.len()), Ordering::Relaxed);
+            let (order, known) = due.ordered(max);
+            return (order, known, census);
+        }
+        let recheck_hint = if max_rechecks > 0 { hints[2] } else { 0 };
+        let mut due = Due::with_capacity(hints[0], hints[1], 0);
+        due.recheck.reserve(recheck_hint);
         let census = {
             let textures = self.queue(super::queue_site::DUE);
-            textures.collect_due_and_census(frame, &mut due)
+            textures.collect_due_and_census_fast(frame, &mut due, max_rechecks > 0)
         };
         let next_hint = |n: usize| if n == 0 { 0 } else { n.saturating_add((n >> 3).max(16)) };
         self.due_hints[0].store(next_hint(due.again.len()), Ordering::Relaxed);
         self.due_hints[1].store(next_hint(due.fresh.len()), Ordering::Relaxed);
-        self.due_hints[2].store(next_hint(due.checked.len()), Ordering::Relaxed);
-        let (order, known) = due.ordered(max);
+        if max_rechecks > 0 {
+            self.due_hints[2].store(next_hint(due.recheck.len()), Ordering::Relaxed);
+        }
+        let (order, mut known, recheck_start) = due.ordered_capped(max, max_rechecks);
+        if recheck_start < order.len() {
+            let textures = self.queue(super::queue_site::DUE);
+            for (slot_idx, &(index, write)) in order[recheck_start..].iter().enumerate() {
+                if textures.same_pos(index, write).is_some() {
+                    known[recheck_start + slot_idx] = textures.checked.get(&index).copied();
+                }
+            }
+        }
         (order, known, census)
     }
 

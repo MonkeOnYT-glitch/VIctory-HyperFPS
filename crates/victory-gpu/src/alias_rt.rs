@@ -42,11 +42,14 @@ const ST_PHYSICAL: usize = 2;
 const ST_OVERFLOW: usize = 3;
 const ST_FALLBACK: usize = 4;
 
-/// Whether physical-page transient RT aliasing is enabled (on by default;
-/// `VICTORY_ALIAS_TARGETS=0` disables).
+/// Whether physical-page transient RT aliasing is enabled (off by default;
+/// opt-in via `VICTORY_ALIAS_TARGETS=1` because shared 64 KiB Tier-2 tiles
+/// without explicit DiscardResource can expose aliased G-buffer/DCC tile
+/// corruption when passes are skipped and force prelude aliasing barriers on
+/// every command list).
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_TARGETS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_TARGETS").is_some_and(|v| v == "1"))
 }
 
 /// Physical local VRAM bytes currently held by aliased RT heap chunks.
@@ -75,7 +78,7 @@ fn tiers(device: &ID3D12Device) -> (bool, i32) {
             heap_tier = opts.ResourceHeapTier.0,
             tiled_tier = tiled,
             supported = heap2 && tiled >= D3D12_TILED_RESOURCES_TIER_2.0,
-            "physical-page transient RT aliasing (VICTORY_ALIAS_TARGETS=0: off)"
+            "physical-page transient RT aliasing (VICTORY_ALIAS_TARGETS=1: on)"
         );
         (heap2, tiled)
     })

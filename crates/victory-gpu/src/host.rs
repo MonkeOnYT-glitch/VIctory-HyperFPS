@@ -6070,6 +6070,11 @@ impl Host {
                                 groups.push((key, u64::from(r.span.pieces), vec![idx]));
                             }
                         }
+                        // Group batched (multi-span) dispatches ahead of single-span
+                        // dispatches and cluster by `(buf_gpu, before_gpu)` so we bind
+                        // each compute PSO/root signature at most once per submission
+                        // and minimize redundant buffer SRV/UAV root bindings.
+                        groups.sort_unstable_by_key(|(k, _, idxs)| (idxs.len() <= 1, k.buf_gpu, k.before_gpu));
                         let jobs_gpu = work.jobs.0.GetGPUVirtualAddress();
                         let jobs_cap = (work.jobs.2 / 8) as u32;
                         let mut bound_batch: Option<bool> = None;
@@ -8416,10 +8421,10 @@ impl HostList {
             }
         };
         drop(states);
-        // An aliased transient RT/DS/UAV transitioning into a write state
+        // An aliased transient RT/DS/UAV entering or reused in a write state
         // requires an aliasing barrier to flush/invalidate prior tile metadata.
         const WRITE_STATES: u32 = 0x4 | 0x8 | 0x10 | 0x400;
-        if aliased_rt && out.is_some() && wanted & WRITE_STATES != 0 {
+        if aliased_rt && wanted & WRITE_STATES != 0 {
             let barrier = D3D12_RESOURCE_BARRIER {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
                 Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -10585,9 +10590,14 @@ impl Batch {
         }
         let mut due = Vec::new();
         self.touches.clear();
+        let mut part_idx = 0usize;
         for (n, list) in runs.iter().enumerate() {
-            if parts.contains(&n) {
+            while parts.get(part_idx).is_some_and(|&p| p < n) {
+                part_idx += 1;
+            }
+            if parts.get(part_idx) == Some(&n) {
                 self.touches.push(Touch::Part);
+                part_idx += 1;
             }
             for step in &list.deferred().copies {
                 match step {
@@ -10610,6 +10620,7 @@ impl Batch {
             .filter_map(|(key, from, to)| Some((self.spans.get(*self.spans_at.get(&key)?)?.0.clone(), from, to)))
             .collect();
         self.front = true;
+        self.ahead.reserve(spans.len());
         for (shadow, from, to) in &spans {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
