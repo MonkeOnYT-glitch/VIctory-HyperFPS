@@ -1397,21 +1397,18 @@ impl TextureQueue {
                 if !again {
                     c[4] = c[4].max(frame.saturating_sub(e.written));
                 }
-                if e.looks > 0 || mapped {
-                    // (Only these can wait for a look again: `recheck`
-                    // leaves a look, `partly` some bytes mapped.)
-                    let checked_pos = if again {
-                        if let Some(&checked) = self.checked.get(&e.index) {
-                            let pos = due.checked.len() as u32;
-                            due.checked.push(checked);
-                            pos
-                        } else {
-                            NO_CHECKED
-                        }
+                if again {
+                    let checked_pos = if let Some(&checked) = self.checked.get(&e.index) {
+                        let pos = due.checked.len() as u32;
+                        due.checked.push(checked);
+                        pos
                     } else {
                         NO_CHECKED
                     };
-                    due.again.push((e.index, e.write, checked_pos));
+                    due.recheck.push((e.index, e.write, checked_pos));
+                } else if e.looks > 0 || mapped {
+                    // Partially mapped or waiting-for-memory slots come first.
+                    due.again.push((e.index, e.write));
                 } else {
                     due.fresh.push((e.index, e.write));
                 }
@@ -1482,12 +1479,14 @@ pub(crate) enum Told {
 }
 
 /// The slots due, taken from the queue ([`TextureQueue::collect_due_and_census`]):
-/// `(slot, write, checked_pos_or_NO_CHECKED)` of those looked at before,
-/// `(slot, write)` of the others, and the side table of [`Checked`] records.
+/// `again` (partially mapped or retried slots), `fresh` (never uploaded yet),
+/// `recheck` (already uploaded whole, periodic blind-write fingerprint checks),
+/// and the side table of [`Checked`] records.
 #[derive(Default)]
 struct Due {
-    again: Vec<(u32, u64, u32)>,
+    again: Vec<(u32, u64)>,
     fresh: Vec<(u32, u64)>,
+    recheck: Vec<(u32, u64, u32)>,
     checked: Vec<Checked>,
 }
 
@@ -1499,6 +1498,7 @@ impl Due {
         Due {
             again: Vec::with_capacity(again),
             fresh: Vec::with_capacity(fresh),
+            recheck: Vec::with_capacity(checked),
             checked: Vec::with_capacity(checked),
         }
     }
@@ -1511,24 +1511,27 @@ impl Due {
 
     /// [`Due::order`], and beside it what [`TextureQueue::checked`] said of
     /// each when they were taken.
+    ///
+    /// Order:
+    /// 1. `again` (partially uploaded / waiting-for-memory slots), newest first.
+    /// 2. `fresh` (never uploaded yet, currently showing stand-in), newest & oldest interleaved.
+    /// 3. `recheck` (already uploaded whole, speculative fingerprint re-scans), newest first.
     fn ordered(self, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
         if max == 0 {
             return (Vec::new(), Vec::new());
         }
-        let Due { mut again, mut fresh, checked } = self;
-        // By the number of the write, counted over the run.
+        let Due { mut again, mut fresh, mut recheck, checked } = self;
+        // 1. Partially mapped or retried slots (newest write first).
         if again.len() > max {
             again.select_nth_unstable_by_key(max, |e| std::cmp::Reverse(e.1));
             again.truncate(max);
         }
         again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
-        let cap = (again.len() + fresh.len()).min(max);
+        let cap = (again.len() + fresh.len() + recheck.len()).min(max);
         let mut order: Vec<(u32, u64)> = Vec::with_capacity(cap);
         let mut known: Vec<Option<Checked>> = Vec::with_capacity(cap);
-        for &(index, write, checked_pos) in &again {
-            order.push((index, write));
-            known.push((checked_pos != NO_CHECKED).then(|| checked[checked_pos as usize]));
-        }
+        order.extend(again);
+        // 2. Fresh never-uploaded slots (alternating newest and oldest).
         let need = max - order.len();
         if need > 0 && !fresh.is_empty() {
             if fresh.len() > need {
@@ -1565,6 +1568,19 @@ impl Due {
             }
         }
         known.resize(order.len(), None);
+        // 3. Periodic blind-write fingerprint rechecks only use remaining budget.
+        let need = max - order.len();
+        if need > 0 && !recheck.is_empty() {
+            if recheck.len() > need {
+                recheck.select_nth_unstable_by_key(need, |e| std::cmp::Reverse(e.1));
+                recheck.truncate(need);
+            }
+            recheck.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+            for &(index, write, checked_pos) in &recheck {
+                order.push((index, write));
+                known.push((checked_pos != NO_CHECKED).then(|| checked[checked_pos as usize]));
+            }
+        }
         (order, known)
     }
 }
@@ -1800,7 +1816,7 @@ fn queue_batch_max() -> usize {
         std::env::var("VICTORY_QUEUE_BATCH_MAX")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
-            .filter(|&n| n >= 1 && n <= 4096)
+            .filter(|&n| (1..=4096).contains(&n))
             .unwrap_or(64)
     })
 }
@@ -4383,6 +4399,21 @@ impl HostHeap {
     /// lost the device to a page fault in the memory of three freed ones.
     /// `VICTORY_SLOT_HOLDS=0`: only the list holds it, as before.
     pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
+        // SAFETY: a live buffer.
+        let buffer_gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        self.constant_at_with_base(index, buffer, buffer_gpu, gpu, size);
+    }
+
+    /// Like [`HostHeap::constant_at`], reusing an already-fetched `buffer_gpu`
+    /// base address across a batch of slots targeting the same buffer.
+    pub(crate) fn constant_at_with_base(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        buffer_gpu: u64,
+        gpu: u64,
+        size: u32,
+    ) {
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
         let Some(host) = host() else { return };
@@ -4399,8 +4430,7 @@ impl HostHeap {
         // A program that reads it as raw bytes reads its twin.
         let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
         if let Some(twin) = twin {
-            // SAFETY: a live buffer that holds the range.
-            let first = (gpu - unsafe { buffer.GetGPUVirtualAddress() }) / 4;
+            let first = (gpu - buffer_gpu) / 4;
             let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_TYPELESS,
                 ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -7611,6 +7641,9 @@ mod tests {
             assert_eq!(*knew, q.checked(index));
         }
         assert_eq!(known.iter().filter(|k| k.is_some()).count(), 1);
+        // Priority order: retried (`again`, 32) -> unuploaded (`fresh`, 33/30) -> speculative (`recheck`, 31).
+        let slots: Vec<u32> = order.iter().map(|&(idx, _)| idx).collect();
+        assert_eq!(slots, [32, 33, 30, 31]);
         let (order, known) = q.due_and_census(u64::MAX).0.ordered(1);
         assert_eq!((order.len(), known.len()), (1, 1));
     }
@@ -7839,13 +7872,17 @@ mod tests {
     #[test]
     fn due_ordered_truncation_matches_full_sort() {
         let reference = |q: &TextureQueue, frame: u64, max: usize| -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
-            let mut again: Vec<(u32, u64, Option<Checked>)> = Vec::new();
+            let mut again: Vec<(u32, u64)> = Vec::new();
             let mut fresh: Vec<(u32, u64)> = Vec::new();
+            let mut recheck: Vec<(u32, u64, Option<Checked>)> = Vec::new();
             for e in &q.entries {
                 if e.due <= frame {
                     let mapped = e.flags & FLAG_MAPPED != 0;
-                    if e.looks > 0 || mapped {
-                        again.push((e.index, e.write, q.checked(e.index)));
+                    let is_recheck = e.flags & FLAG_CHECKED != 0;
+                    if is_recheck {
+                        recheck.push((e.index, e.write, q.checked(e.index)));
+                    } else if e.looks > 0 || mapped {
+                        again.push((e.index, e.write));
                     } else {
                         fresh.push((e.index, e.write));
                     }
@@ -7853,19 +7890,24 @@ mod tests {
             }
             again.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
             fresh.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
-            let mut order: Vec<(u32, u64)> = again.iter().map(|&(i, w, _)| (i, w)).collect();
-            let mut known: Vec<Option<Checked>> = again.iter().map(|a| a.2).collect();
+            recheck.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+            let mut order: Vec<(u32, u64)> = again.into_iter().take(max).collect();
+            let mut known: Vec<Option<Checked>> = vec![None; order.len()];
             let (mut new, mut old) = (0, fresh.len());
             while new < old && order.len() < max {
                 order.push(fresh[new]);
+                known.push(None);
                 new += 1;
                 if new < old && order.len() < max {
                     old -= 1;
                     order.push(fresh[old]);
+                    known.push(None);
                 }
             }
-            order.truncate(max);
-            known.resize(order.len(), None);
+            for &(i, w, c) in recheck.iter().take(max.saturating_sub(order.len())) {
+                order.push((i, w));
+                known.push(c);
+            }
             (order, known)
         };
 

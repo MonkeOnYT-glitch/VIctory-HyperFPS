@@ -2302,7 +2302,7 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
         {
             static ASKED: AtomicU32 = AtomicU32::new(0);
             let n = ASKED.fetch_add(1, Relaxed);
-            if n < 4 || n % 120 == 0 {
+            if n < 4 || n.is_multiple_of(120) {
                 tracing::info!(
                     n,
                     code,
@@ -2315,7 +2315,9 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
                 );
             }
         }
-        if code == 0 {
+        // `OUT_OF_VRAM` (39) is a Streamline warning when DXGI usage is near
+        // budget; `state` is still populated with the real presented count.
+        if code == 0 || code == OUT_OF_VRAM {
             FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
             FG_SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN_ALL.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);

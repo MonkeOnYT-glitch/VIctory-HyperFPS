@@ -132,7 +132,22 @@ pub(crate) fn refresh() {
 
 pub(crate) fn headroom() -> Option<u64> {
     let bytes = HEADROOM.load(Ordering::Relaxed);
-    (bytes != u64::MAX).then_some(bytes)
+    (bytes != u64::MAX).then_some(bytes.min(room_cap()))
+}
+
+/// `VICTORY_HOST_ROOM_MB=<n>` (a test): the PC's memory is taken to have no
+/// more room than that, so that a PC with memory to spare goes by the rules
+/// of one without ([`host_texture_idle_ms`]: 8 GiB and a quarter of RAM are
+/// its lines).
+fn room_cap() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let Some(mb) = std::env::var("VICTORY_HOST_ROOM_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) else {
+            return u64::MAX;
+        };
+        tracing::info!(mb, "the PC's memory is taken to have no more room than this (VICTORY_HOST_ROOM_MB)");
+        mb << 20
+    })
 }
 
 /// The PC's memory free now, in bytes (0 if Windows does not say).
@@ -254,6 +269,6 @@ mod tests {
         assert_eq!(host_texture_idle_for(7 * GIB, 64 * GIB), Some(1_000));
         assert_eq!(host_texture_idle_for(9 * GIB, 32 * GIB), None);
         assert_eq!(host_texture_idle_for(7 * GIB, 32 * GIB), Some(1_000));
-        assert_eq!(host_texture_idle_for(1 * GIB, 0), None);
+        assert_eq!(host_texture_idle_for(GIB, 0), None);
     }
 }

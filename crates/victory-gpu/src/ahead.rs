@@ -121,7 +121,10 @@ fn fill() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
     let began = std::time::Instant::now();
-    let mut want = first();
+    let tight_vram = host.video_memory().is_some_and(|[budget, ..]| budget <= 12 << 30);
+    let mut want_shared = first();
+    let mut want_card = if tight_vram { first().min(256) } else { first() };
+    let kept_card = if tight_vram { 128 } else { KEPT };
     let mut said = false;
     loop {
         let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner()).len();
@@ -131,22 +134,31 @@ fn fill() {
         // textures need (seven tenths of the budget; the title's own copies stop at eight).
         let card_room = card_wanted
             && host.video_memory().is_none_or(|[budget, used, ..]| used + SIZE <= budget / 100 * 70);
-        let (more_shared, more_card) = (shared < want, card < want && card_room);
+        // Release excess idle card buffers if VRAM gets tight on <= 12 GiB cards.
+        if tight_vram && !card_room && card > 32 {
+            let mut lock = CARD.lock().unwrap_or_else(|e| e.into_inner());
+            if lock.len() > 32 {
+                lock.truncate(32);
+            }
+        }
+        let (more_shared, more_card) = (shared < want_shared, card < want_card && card_room);
         if !more_shared && !more_card {
-            if !said && shared >= want && (card >= want || !card_room) && card_wanted {
+            if !said && shared >= want_shared && (card >= want_card || !card_room) && card_wanted {
                 said = true;
                 tracing::info!(
                     "buffers of 64 KiB made ahead (VICTORY_BUFFERS_AHEAD={}): {} the CPU maps, {} on the card, in store {:.1} s after \
-                     the first title buffer got its copy on the card; taken meanwhile {} and {}; from now on {} are kept",
+                     the first title buffer got its copy on the card; taken meanwhile {} and {}; from now on {} shared / {} card are kept",
                     first(),
                     shared,
                     card,
                     began.elapsed().as_secs_f64(),
                     TAKEN[0].load(Ordering::Relaxed),
                     TAKEN[1].load(Ordering::Relaxed),
-                    first().min(KEPT)
+                    first().min(KEPT),
+                    first().min(kept_card)
                 );
-                want = first().min(KEPT);
+                want_shared = first().min(KEPT);
+                want_card = first().min(kept_card);
             }
             std::thread::sleep(std::time::Duration::from_millis(if said { 20 } else { 50 }));
             continue;
