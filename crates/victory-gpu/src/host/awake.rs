@@ -64,15 +64,33 @@ enum Mode {
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_CARD_AWAKE").as_deref() {
-        Ok("1") => Mode::On,
+        Ok("1") | Ok("always") => Mode::On,
         Ok("turns") => Mode::ByTurns,
         _ => Mode::Off,
     })
 }
 
+/// No count while Reflex paces the process (frame generation), unless
+/// `VICTORY_CARD_AWAKE=always`. Reflex measures the GPU time of each frame from
+/// the card's queues and counts this never-ending job in: the card then looks
+/// busy for the whole frame, Reflex takes the frame for GPU-bound and sleeps
+/// the CPU in each present to match it, which keeps the frame that long. In
+/// about half of the starts with frame generation the game then held 14.0 fps
+/// (71.4 ms a frame) for the whole session (VIctory-NVIDIA #1405, #995, #515).
+fn left_out_for_reflex() -> bool {
+    if std::env::var("VICTORY_CARD_AWAKE").as_deref() == Ok("always") || !crate::streamline::reflex_on() {
+        return false;
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!("the card is not kept awake while Reflex paces frames (VICTORY_CARD_AWAKE=always keeps it)");
+    });
+    true
+}
+
 /// A submission of the title's goes to `device`'s drawing queue.
 pub(super) fn sent(device: &ID3D12Device) {
-    if mode() == Mode::Off {
+    if mode() == Mode::Off || left_out_for_reflex() {
         return;
     }
     let now = now_ms();
