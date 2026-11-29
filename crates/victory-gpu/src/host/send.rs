@@ -120,9 +120,39 @@ unsafe impl Send for Memory {}
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
-/// At most this much is kept (of the card's memory, with [`on_card`]).
+/// At most this much is kept (of the card's memory, with [`on_card`]; capped
+/// tighter on `<= 32 GiB` hosts so upload spares do not crowd out system RAM).
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    if on_card() {
+        256 << 20
+    } else if crate::residency::limited_host_ram() {
+        192 << 20
+    } else {
+        768 << 20
+    }
+}
+
+/// Drops spare submission upload buffers under host memory pressure.
+pub(super) fn trim() {
+    const PRESSURE_KEPT: u64 = 32 << 20;
+    let gone: Vec<Memory> = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.is_empty() {
+            return;
+        }
+        spare.sort_by_key(|m| std::cmp::Reverse(m.size));
+        let mut kept_bytes = 0u64;
+        let mut keep = 0usize;
+        for m in spare.iter() {
+            if kept_bytes + m.size > PRESSURE_KEPT {
+                break;
+            }
+            kept_bytes += m.size;
+            keep += 1;
+        }
+        spare.split_off(keep)
+    };
+    drop(gone);
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through

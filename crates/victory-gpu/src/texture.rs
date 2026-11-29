@@ -123,7 +123,23 @@ static SPARE_LINEAR: Mutex<(std::collections::BTreeMap<u64, Vec<SpareLinear>>, u
     Mutex::new((std::collections::BTreeMap::new(), 0));
 
 const LINEAR_ITEM_MOST: u64 = 64 << 20;
-const LINEAR_POOL_MOST: u64 = 256 << 20;
+
+fn linear_pool_most() -> u64 {
+    if crate::residency::limited_host_ram() { 64 << 20 } else { 256 << 20 }
+}
+
+/// Drops spare GPU-detile linear buffers under memory pressure.
+pub(crate) fn trim_linear() {
+    let gone = {
+        let mut all = SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner());
+        if all.1 == 0 {
+            return;
+        }
+        all.1 = 0;
+        std::mem::take(&mut all.0)
+    };
+    drop(gone);
+}
 
 struct SpareLinear(ID3D12Resource);
 // SAFETY: a device-local buffer only lists name.
@@ -638,7 +654,7 @@ impl Drop for Staging {
             && gpu.pooled != 0
         {
             let mut all = SPARE_LINEAR.lock().unwrap_or_else(|e| e.into_inner());
-            if all.1 + gpu.pooled <= LINEAR_POOL_MOST {
+            if all.1 + gpu.pooled <= linear_pool_most() {
                 all.1 += gpu.pooled;
                 all.0.entry(gpu.pooled).or_default().push(SpareLinear(gpu.linear.clone()));
             }

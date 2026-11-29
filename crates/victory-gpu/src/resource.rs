@@ -2984,6 +2984,17 @@ pub(crate) fn flush_pending() -> bool {
     FLUSH_ASKED.load(std::sync::atomic::Ordering::Relaxed) != 0
 }
 
+/// Bytes freed by the most recent [`let_go_idle`] run (both idle textures and
+/// evicted descriptor-held textures), used by the host sweep scheduler to back
+/// off repeated sweeps when nothing is being freed.
+#[cfg(windows)]
+static LAST_SWEEP_FREED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+pub(crate) fn last_sweep_freed_bytes() -> u64 {
+    LAST_SWEEP_FREED_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The passes of [`let_go_idle`], each `(for_host, idle_ms, most)`: the PC's
 /// pass (placed textures whose title memory is no longer mapped) while its
 /// memory is tight (`host_idle`), and then the card's own (`card`: its idle
@@ -3071,12 +3082,22 @@ pub(crate) fn let_go_idle() {
     // the card's rule STILL runs afterwards so tight host commit on 32 GB RAM
     // never starves GPU VRAM eviction on an 8 GB card.
     // (A flush also takes copies whose title memory is still mapped.)
-    let host_idle = if flush != 0 { None } else { crate::residency::host_texture_idle_ms() };
+    // When the host-unmapped pass finds nothing to free, back off for 5 s so
+    // we do not call VirtualQuery + MAPPING.try_read on thousands of mapped
+    // textures on every sweep.
+    static HOST_PASS_NEXT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now_ms = crate::host::now_ms();
+    let host_idle = if flush != 0 || now_ms < HOST_PASS_NEXT_MS.load(Relaxed) {
+        None
+    } else {
+        crate::residency::host_texture_idle_ms()
+    };
     static BOTH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let both = *BOTH.get_or_init(|| std::env::var_os("VICTORY_SWEEP_BOTH").is_none_or(|v| v != "0"));
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+    let mut host_taken = 0u64;
     // Without a byte limit, while textures are kept for minutes, a part of
     // them at each look, the next one at the next: a play has over 100,000
     // (`VICTORY_TEXTURE_SWEEP=whole`: all each time, as before). Each pass
@@ -3198,7 +3219,6 @@ pub(crate) fn let_go_idle() {
     // Every 5 s, also reclaim placed render targets / UAVs whose title memory
     // has been unmapped and which have been idle and unreferenced for 30 s.
     static NEXT_DEAD_RT_SWEEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let now_ms = crate::host::now_ms();
     let next_rt = NEXT_DEAD_RT_SWEEP.load(Relaxed);
     let do_dead_rts = now_ms >= next_rt
         && NEXT_DEAD_RT_SWEEP.compare_exchange(next_rt, now_ms.saturating_add(5_000), Relaxed, Relaxed).is_ok();
@@ -3222,6 +3242,8 @@ pub(crate) fn let_go_idle() {
         // Chunked scan & eviction: hold `TEXTURES` only for short batches so
         // texture creation and destruction on the title and submit threads do
         // not stall behind a 100k-entry sweep (`VICTORY_SWEEP_ASYNC`).
+        // Yield every 4 chunks instead of every chunk so a BELOW_NORMAL sweep
+        // does not get preempted for tens of milliseconds between tiny batches.
         const SCAN_CHUNK: usize = 2048;
         const EVICT_CHUNK: usize = 64;
         for (for_host, idle_ms, most) in passes.into_iter().flatten() {
@@ -3230,6 +3252,7 @@ pub(crate) fn let_go_idle() {
                 let (large_tiers, small_tiers) = crate::pool::block_occupancy_tiers();
                 let mut by_age: Vec<(u64, usize)> = Vec::new();
                 let mut cursor = 0usize;
+                let mut chunks = 0usize;
                 loop {
                     let mut count = 0usize;
                     let mut last = cursor;
@@ -3251,11 +3274,14 @@ pub(crate) fn let_go_idle() {
                         break;
                     }
                     cursor = last.saturating_add(1);
-                    std::thread::yield_now();
+                    chunks += 1;
+                    if chunks & 3 == 0 {
+                        std::thread::yield_now();
+                    }
                 }
                 by_age.sort_unstable();
                 let mut to_retire = Vec::new();
-                for chunk in by_age.chunks(EVICT_CHUNK) {
+                for (i, chunk) in by_age.chunks(EVICT_CHUNK).enumerate() {
                     if taken >= most {
                         break;
                     }
@@ -3276,7 +3302,9 @@ pub(crate) fn let_go_idle() {
                     for host in to_retire.drain(..) {
                         crate::host::retire(host);
                     }
-                    std::thread::yield_now();
+                    if (i + 1) & 3 == 0 {
+                        std::thread::yield_now();
+                    }
                 }
             } else {
                 let part = if flush != 0 || whole || (idle_ms < 60_000 && !for_host) {
@@ -3287,6 +3315,7 @@ pub(crate) fn let_go_idle() {
                 let cursor_slot = &FROM[usize::from(for_host)];
                 let mut cursor = if part == PART { cursor_slot.load(Relaxed) } else { 0 };
                 let mut left = part;
+                let mut chunks = 0usize;
                 let mut to_retire = Vec::new();
                 while left > 0 {
                     let take = left.min(SCAN_CHUNK);
@@ -3316,14 +3345,21 @@ pub(crate) fn let_go_idle() {
                     if part == PART && left == 0 {
                         cursor_slot.store(cursor, Relaxed);
                     }
-                    std::thread::yield_now();
+                    chunks += 1;
+                    if chunks & 3 == 0 {
+                        std::thread::yield_now();
+                    }
                 }
+            }
+            if for_host {
+                host_taken += taken;
             }
         }
         if do_dead_rts {
             let mut dead_rts = 0u64;
             let mut dead_bytes = 0u64;
             let mut cursor = 0usize;
+            let mut chunks = 0usize;
             let mut to_retire = Vec::new();
             loop {
                 let mut count = 0usize;
@@ -3348,7 +3384,10 @@ pub(crate) fn let_go_idle() {
                     break;
                 }
                 cursor = last.saturating_add(1);
-                std::thread::yield_now();
+                chunks += 1;
+                if chunks & 3 == 0 {
+                    std::thread::yield_now();
+                }
             }
             if dead_rts > 0 {
                 tracing::info!(dead_rts, freed_mb = dead_bytes >> 20, "reclaimed unmapped idle render targets");
@@ -3397,6 +3436,9 @@ pub(crate) fn let_go_idle() {
                     crate::host::retire(host);
                 }
             }
+            if for_host {
+                host_taken += taken;
+            }
         }
         if do_dead_rts {
             let mut dead_rts = 0u64;
@@ -3417,6 +3459,9 @@ pub(crate) fn let_go_idle() {
         // and a lock taken twice by one thread waits for ever.
         drop(all);
     }
+    if host_idle.is_some() && host_taken == 0 {
+        HOST_PASS_NEXT_MS.store(now_ms.saturating_add(5_000), Relaxed);
+    }
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
@@ -3432,6 +3477,7 @@ pub(crate) fn let_go_idle() {
         host_idle.unwrap_or(card.0)
     };
     let (slot_went, slot_bytes) = slot_evict(memory, slot_idle_ms, IDLE_FRAMES, flush);
+    LAST_SWEEP_FREED_BYTES.store(bytes.saturating_add(slot_bytes), Relaxed);
     if flush == FLUSH_HARD {
         let (staged, staged_bytes) = crate::texture::let_go_staging(flush_idle_ms(flush).0);
         crate::host::drop_spare_chunks();
