@@ -1,4 +1,53 @@
-# VIctory on NVIDIA
+# VIctory: HyperFPS
+
+**Ultra-fast ground-up memory, coherence, and D3D12 rewrite of VIctory built for maximum FPS, smoother frame pacing, and low-VRAM stability.**
+
+> Built on top of [`trustno1-coder/VIctory-NVIDIA`](https://github.com/trustno1-coder/VIctory-NVIDIA) (`e1f2eb6`) and upstream VIctory under **GNU GPL-3.0**. Contains **no game files** and **no proprietary NVIDIA/AMD binaries**.
+
+## What Makes VIctory: HyperFPS Fast
+
+- **Class 2 GPU-Owned Buffers (`VICTORY_GPU_RESIDENT=1`, default ON):** Keeps GPU-written 64 KiB buffer pieces resident in VRAM with zero per-frame CPU readbacks, guarded by a `PAGE_NOACCESS` VEH trap, Dekker post-shootdown rollback, 4 MiB sub-region circuit breakers, and an independent `FastCopy` `D3D12_COMMAND_LIST_TYPE_COPY` queue.
+- **Generational Hot / Warm / Cold 4 KiB Sub-Card Dirty Tracker (`VICTORY_CARD_STRATA=1`, default ON):** Promotes hot unaliased buffers to `PAGE_READWRITE` (zero VEH faults, zero `VirtualProtect` IPIs) and hashes 16 × 4 KiB sub-cards with SIMD `XxHash3_64` to copy only touched 4 KiB slices.
+- **Windows Commit-Charge Relief:**
+  - 64 MiB reclaimable `SEC_RESERVE` physical sections in `xmem` (`VICTORY_XMEM_SLAB_MB=64`).
+  - `VirtualAlloc` + `MEM_DECOMMIT` snapshot slabs for `shadow::POOL` (`VICTORY_POOL_DECOMMIT=1`).
+  - Win11 inbox `ID3D12Device9::CreateShaderCacheSession` (`VICTORY_PSO_CACHE=session`) with a 16 MiB hard RAM cap replacing multi-GB mapped `host-pipelines.bin` freezes.
+  - 32 GiB commit-safe `mimalloc` tuning + S3-FIFO scan-resistant VRAM eviction + async `EnqueueMakeResident` + event-driven DXGI budget watcher.
+- **Zero-Bottleneck GPU Submission & Recording:**
+  - Compile-time non-UAV ReBAR `D3D12_HEAP_TYPE_GPU_UPLOAD` scratch (`VICTORY_SCRATCH_BAR=1`, 64 MiB cap with `< 80%` VRAM guard) + AVX2 non-temporal `nt_copy_wc` streaming stores.
+  - Scoped D3D12 Enhanced Barriers (`ID3D12GraphicsCommandList7::Barrier`, `VICTORY_ENHANCED_BARRIERS=1`) replacing full-pipeline NULL UAV stalls.
+  - Contention-activated 8-shard per-worker dynamic descriptor slabs (strictly within NVIDIA's 1,000,000-view heap cap) + batch-pooled `VICTORY_THIN` command streams.
+- **Audio & Streaming Upgrades:** `libdeflater` decompression, XMA Pro Audio MMCSS scheduling + raised-cosine windowing, and triple-buffered swapchain presentation.
+- **Untouched Shader Translator:** `crates/victory-shader/` is kept 100% intact for full compatibility with existing character/face/hair rendering fixes.
+
+### Quick Build
+
+```powershell
+cargo build --release --bin victory
+```
+
+For maximum speed on your exact CPU (non-portable binary):
+
+```powershell
+$env:RUSTFLAGS = '-C target-cpu=native'
+cargo build --release --bin victory
+```
+
+### Feature Toggles (all ON by default)
+
+| Variable | Default | Disable / Fallback |
+| --- | --- | --- |
+| `VICTORY_GPU_RESIDENT` | `1` | `0` (disable Class 2 GPU-owned pieces) |
+| `VICTORY_CARD_STRATA` | `1` | `0` (disable Hot/Warm/Cold sub-card tracker) |
+| `VICTORY_XMEM_SLAB_MB` | `64` | `0` (disable 64 MiB `xmem` section slabbing) |
+| `VICTORY_POOL_DECOMMIT` | `1` | `0` (disable `MEM_DECOMMIT` snapshot slabs) |
+| `VICTORY_PSO_CACHE` | `session` | `library` (revert to legacy `host-pipelines.bin`) |
+| `VICTORY_SCRATCH_BAR` | `1` | `0` (keep scratch on system `UPLOAD` heaps) |
+| `VICTORY_ENHANCED_BARRIERS` | `1` | `0` (revert to legacy NULL UAV barriers) |
+
+---
+
+## Upstream VIctory on NVIDIA Documentation
 
 > **Reporting a problem?** Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
