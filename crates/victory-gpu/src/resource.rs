@@ -1367,6 +1367,56 @@ struct Hosted {
     /// Encoded pool block `((small_pool as u32) << 31) | block_idx` for O(1)
     /// block-aware idle eviction (`u32::MAX` when unpooled or evicted).
     pool_block: std::sync::atomic::AtomicU32,
+    /// S3-FIFO scan-resistant hit counter (`0..=3`), incremented at most once
+    /// per `moment()` frame window so one-hit-wonder camera/driving scans stay
+    /// at `0` (Small queue) and evict before hot recurring textures (`1..=3`).
+    cache_freq: std::sync::atomic::AtomicU8,
+}
+
+/// S3-FIFO ghost ring (max 65,536 evicted texture handles = ~512 KiB): if an
+/// evicted texture is requested again soon, it re-admits warm (`cache_freq = 2`)
+/// straight into the Main tier so hot textures resist scan thrash.
+#[cfg(windows)]
+struct GhostRing {
+    order: std::collections::VecDeque<usize>,
+    set: foldhash::HashSet<usize>,
+}
+
+#[cfg(windows)]
+impl GhostRing {
+    const CAP: usize = 65_536;
+
+    fn new() -> Self {
+        Self {
+            order: std::collections::VecDeque::with_capacity(1024),
+            set: foldhash::HashSet::default(),
+        }
+    }
+
+    fn note(&mut self, key: usize) {
+        if self.set.insert(key) {
+            self.order.push_back(key);
+            while self.order.len() > Self::CAP {
+                if let Some(old) = self.order.pop_front() {
+                    self.set.remove(&old);
+                }
+            }
+        }
+    }
+
+    fn take(&mut self, key: usize) -> bool {
+        self.set.remove(&key)
+    }
+}
+
+#[cfg(windows)]
+static GHOST: std::sync::LazyLock<parking_lot::Mutex<GhostRing>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(GhostRing::new()));
+
+#[cfg(windows)]
+fn s3fifo_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EVICT_S3FIFO").is_none_or(|v| v != "0"))
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -2098,6 +2148,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         KINDS[6].fetch_add(1, Relaxed);
         *made = Some((std::sync::Arc::new(host), None));
+        // S3-FIFO Ghost re-admission: a texture evicted earlier that came back
+        // starts warm (`freq = 2`, Main tier) so scan thrash does not re-evict it.
+        if s3fifo_on() && GHOST.lock().take(this as usize) {
+            r.host.cache_freq.store(2, Relaxed);
+        }
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
@@ -2114,8 +2169,16 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
     }
     let now = crate::host::moment();
-    if r.host.used.load(Relaxed) != now {
+    let prev = r.host.used.load(Relaxed);
+    if prev != now {
         r.host.used.store(now, Relaxed);
+        if prev != 0 {
+            // Increment at most once per distinct moment window, saturating at 3.
+            let f = r.host.cache_freq.load(Relaxed);
+            if f < 3 {
+                r.host.cache_freq.store(f + 1, Relaxed);
+            }
+        }
     }
     made.clone()
 }
@@ -3152,6 +3215,10 @@ pub(crate) fn let_go_idle() {
                 // a use makes its copy again.
                 r.host.used.store(0, Relaxed);
                 r.host.pool_block.store(u32::MAX, Relaxed);
+                r.host.cache_freq.store(0, Relaxed);
+                if s3fifo_on() {
+                    GHOST.lock().note(at);
+                }
                 detached
             } else {
                 None
@@ -3266,7 +3333,15 @@ pub(crate) fn let_go_idle() {
                             let used = r.host.used.load(Relaxed);
                             if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
                                 let tier = block_tier(r.host.pool_block.load(Relaxed), &large_tiers, &small_tiers);
-                                by_age.push(((u64::from(tier) << 32) | (used & 0xffff_ffff), at));
+                                let freq = if s3fifo_on() {
+                                    u64::from(r.host.cache_freq.load(Relaxed))
+                                } else {
+                                    0
+                                };
+                                // S3-FIFO priority: one-hit wonders (`freq == 0`, Small queue) evict
+                                // before recurring Main-queue textures (`freq == 1..=3`), then by
+                                // emptiest pool block and oldest age.
+                                by_age.push(((freq << 40) | (u64::from(tier) << 32) | (used & 0xffff_ffff), at));
                             }
                         }
                     }
@@ -4433,6 +4508,7 @@ fn hand_out_resource(
             slot_returned: std::sync::atomic::AtomicU64::new(0),
             twin_tried: std::sync::atomic::AtomicBool::new(false),
             pool_block: std::sync::atomic::AtomicU32::new(u32::MAX),
+            cache_freq: std::sync::atomic::AtomicU8::new(0),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).

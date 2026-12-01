@@ -1734,7 +1734,34 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
+fn use_libdeflate() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("VICTORY_INFLATE").as_deref(), Ok("zlib") | Ok("0")))
+}
+
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    if use_libdeflate() {
+        thread_local! {
+            static DECOMP: std::cell::RefCell<libdeflater::Decompressor> =
+                std::cell::RefCell::new(libdeflater::Decompressor::new());
+        }
+        return DECOMP.with_borrow_mut(|decomp| {
+            let out_len = out.len();
+            let mut scratch = [0u8; 1];
+            let dest = if out_len == 0 { &mut scratch[..] } else { out };
+            match decomp.zlib_decompress(source, dest) {
+                Ok(written) if written <= out_len => Ok(written),
+                other => {
+                    tracing::debug!(?other, "dstorage: libdeflate zlib stream");
+                    Err(INVALID_DATA)
+                }
+            }
+        });
+    }
+    inflate_zlib_rs(source, out)
+}
+
+fn inflate_zlib_rs(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));

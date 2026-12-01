@@ -682,24 +682,112 @@ fn dump_input(index: u32, context: Context) {
     let _ = std::fs::write(dir.join(format!("{n:02}-{index}.xma")), input.unwrap_or_default());
 }
 
+/// Promotes the current thread to Windows MMCSS "Pro Audio" priority via
+/// `System32\avrt.dll` so shader compiles and recording threads cannot starve
+/// XMA audio decoding. Returns `None` gracefully if unavailable.
+#[cfg(windows)]
+fn register_pro_audio_mmcss() {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+    type AvSetMmThreadCharacteristicsW =
+        unsafe extern "system" fn(task_name: *const u16, task_index: *mut u32) -> *mut std::ffi::c_void;
+    const AVRT_DLL: [u16; 9] = [
+        b'a' as u16, b'v' as u16, b'r' as u16, b't' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+    ];
+    const PRO_AUDIO: [u16; 10] = [
+        b'P' as u16, b'r' as u16, b'o' as u16, b' ' as u16, b'A' as u16, b'u' as u16, b'd' as u16, b'i' as u16,
+        b'o' as u16, 0,
+    ];
+    // SAFETY: loads Windows inbox `avrt.dll` from System32 and registers the thread with MMCSS.
+    unsafe {
+        let lib = LoadLibraryExW(AVRT_DLL.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if lib.is_null() {
+            return;
+        }
+        let Some(sym) = GetProcAddress(lib, c"AvSetMmThreadCharacteristicsW".as_ptr().cast()) else {
+            return;
+        };
+        let func: AvSetMmThreadCharacteristicsW = std::mem::transmute(sym);
+        let mut idx = 0u32;
+        let handle = func(PRO_AUDIO.as_ptr(), &mut idx);
+        if !handle.is_null() {
+            tracing::info!("victory XMA decoder registered with MMCSS Pro Audio");
+        }
+    }
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from.
 fn wake_decoder() {
-    static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
-    DECODER
-        .get_or_init(|| {
-            std::thread::Builder::new()
-                .name("victory XMA decoder".into())
-                .spawn(|| {
-                    loop {
-                        xma().pump();
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, INFINITE, SetEvent,
+            SetWaitableTimerEx, WaitForMultipleObjects,
+        };
+        struct XmaWake(usize);
+        static WAKE_EVENT: OnceLock<XmaWake> = OnceLock::new();
+        let ev = WAKE_EVENT.get_or_init(|| {
+            // SAFETY: creates an auto-reset event for waking the XMA decoder thread.
+            let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+            let ev_raw = event as usize;
+            let _ = std::thread::Builder::new().name("victory XMA decoder".into()).spawn(move || {
+                register_pro_audio_mmcss();
+                const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+                // SAFETY: creates a 1 ms high-resolution waitable timer so XMA decoding
+                // never stalls on Windows' 15.6 ms default OS timer tick.
+                let timer = unsafe {
+                    CreateWaitableTimerExW(
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                        TIMER_ALL_ACCESS,
+                    )
+                };
+                let handles = [ev_raw as windows_sys::Win32::Foundation::HANDLE, timer];
+                loop {
+                    xma().pump();
+                    if !timer.is_null() && ev_raw != 0 {
+                        // 1 ms (10,000 * 100 ns) relative high-resolution wakeup.
+                        let due: i64 = -10_000;
+                        // SAFETY: valid event and waitable timer handles.
+                        unsafe {
+                            SetWaitableTimerEx(timer, &due, 0, None, std::ptr::null(), std::ptr::null(), 0);
+                            WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE);
+                        }
+                    } else {
+                        std::thread::park_timeout(std::time::Duration::from_millis(1));
                     }
-                })
-                .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
-        })
-        .unpark();
+                }
+            });
+            XmaWake(ev_raw)
+        });
+        if ev.0 != 0 {
+            // SAFETY: valid event handle kept alive for the process lifetime.
+            unsafe {
+                SetEvent(ev.0 as windows_sys::Win32::Foundation::HANDLE);
+            }
+        }
+        return;
+    }
+    #[cfg(not(windows))]
+    {
+        static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
+        DECODER
+            .get_or_init(|| {
+                std::thread::Builder::new()
+                    .name("victory XMA decoder".into())
+                    .spawn(|| {
+                        loop {
+                            xma().pump();
+                            std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        }
+                    })
+                    .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
+            })
+            .unpark();
+    }
 }
 
 /// Runs an XMA command; false for one this does not know.

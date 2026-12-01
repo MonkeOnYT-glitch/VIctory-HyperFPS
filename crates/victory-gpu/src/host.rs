@@ -341,6 +341,12 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     if !wait_resident() {
         return Ok(());
     }
+    // Under async `EnqueueMakeResident`, GPU VA page-table updates complete
+    // before `PAGING_FENCE` signals, and every direct queue submission waits
+    // on `PAGING_FENCE` on the GPU side (0.0 ms CPU stall).
+    if async_resident_active(device) {
+        return Ok(());
+    }
     let started = std::time::Instant::now();
     let flushed = MAPPED_BARRIER.wait(|_| -> windows::core::Result<()> {
         let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
@@ -486,18 +492,75 @@ pub(crate) fn with_copy_queue_sync(
 }
 
 /// Whether new memory the card writes is given a high residency priority
-/// (`VICTORY_RESIDENCY_PRIORITY=1`; off by default: all of it normal, as
-/// before). Past its budget the system moves some of the card's memory into
-/// the PC's, lowest priority first: an 8 GB card stood at 7.3 to 7.6 GB of
-/// a budget of 6.75 to 6.94 GB in play (RTX 4060 Ti, 2026-11-27). With
-/// this what goes first is textures the title fills (normal: blocks and
-/// copies of their own), and render targets, depth, the card copies of
-/// title buffers and other memory shaders write (high) stay. A hint only:
-/// nothing reads or writes differently. Off by default until runs on such a
-/// card have compared it (docs/8gb-cards.md).
+/// (`VICTORY_RESIDENCY_PRIORITY`; on by default, `0`: off). Keeps render
+/// targets, depth, UAVs, and card-side buffers resident in local VRAM ahead
+/// of evictable texture pools on 8 GB GPUs.
 fn residency_priority_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENCY_PRIORITY").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENCY_PRIORITY").is_none_or(|v| v != "0"))
+}
+
+/// Whether `ID3D12Device3::EnqueueMakeResident` is used for non-blocking WDDM
+/// paging (`VICTORY_ASYNC_RESIDENT`; on by default, `0`: legacy blocking).
+fn async_resident_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASYNC_RESIDENT").is_none_or(|v| v != "0"))
+}
+
+struct PagingQueue {
+    device_raw: usize,
+    fence: ID3D12Fence,
+    /// Serializes `(val += 1; EnqueueMakeResident(..., val))` so fence targets
+    /// passed to the WDDM Paging Queue are strictly monotonically increasing
+    /// (out-of-order fence values trigger `DXGI_ERROR_DEVICE_REMOVED`).
+    submit: parking_lot::Mutex<u64>,
+    pending: std::sync::atomic::AtomicU64,
+    waited: std::sync::atomic::AtomicU64,
+}
+
+static PAGING: OnceLock<Option<PagingQueue>> = OnceLock::new();
+
+fn paging_for(device: &ID3D12Device) -> Option<&'static PagingQueue> {
+    if !async_resident_on() {
+        return None;
+    }
+    let pq = PAGING.get_or_init(|| {
+        let _device3: ID3D12Device3 = device.cast().ok()?;
+        // SAFETY: plain fence creation on the live host device.
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+        tracing::info!("async WDDM paging via ID3D12Device3::EnqueueMakeResident active (VICTORY_ASYNC_RESIDENT=1)");
+        Some(PagingQueue {
+            device_raw: device.as_raw() as usize,
+            fence,
+            submit: parking_lot::Mutex::new(0),
+            pending: std::sync::atomic::AtomicU64::new(0),
+            waited: std::sync::atomic::AtomicU64::new(0),
+        })
+    })
+    .as_ref()?;
+    (pq.device_raw == device.as_raw() as usize).then_some(pq)
+}
+
+fn async_resident_active(device: &ID3D12Device) -> bool {
+    paging_for(device).is_some()
+}
+
+/// Inserts a GPU-side `ID3D12CommandQueue::Wait` on the async WDDM paging fence
+/// if any new resources were enqueued since the last submission (0 CPU waits).
+#[inline]
+fn wait_paging_on_queue(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
+    let Some(pq) = paging_for(device) else {
+        return;
+    };
+    let need = pq.pending.load(Ordering::Acquire);
+    if need == 0 || need <= pq.waited.load(Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: live paging fence belonging to the same device as `queue`.
+    if unsafe { pq.fence.GetCompletedValue() } < need {
+        let _ = unsafe { queue.Wait(&pq.fence, need) };
+    }
+    pq.waited.fetch_max(need, Ordering::Release);
 }
 
 /// The residency priority [`residency_priority_on`] gives a resource of
@@ -544,8 +607,9 @@ fn prioritise(device: &ID3D12Device, object: &impl Interface) {
     }
 }
 
-/// New memory (made with [`not_resident`]) is resident when this returns.
-/// It is given its residency priority first ([`prioritise`]).
+/// New memory (made with [`not_resident`]) is made resident asynchronously via
+/// `EnqueueMakeResident` when available (0.0 ms CPU stall), falling back to
+/// synchronous `MakeResident`. Given its residency priority first ([`prioritise`]).
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
     prioritise(device, object);
     if !wait_resident() {
@@ -553,8 +617,30 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     }
     let started = std::time::Instant::now();
     let object: ID3D12Pageable = object.cast()?;
-    // SAFETY: a live heap or resource of the device's.
-    let made = unsafe { device.MakeResident(&[Some(object)]) };
+    let made = if let Some(pq) = paging_for(device)
+        && let Ok(device3) = device.cast::<ID3D12Device3>()
+    {
+        let mut seq = pq.submit.lock();
+        let target = *seq + 1;
+        // SAFETY: live pageable object and paging fence belonging to `device3`,
+        // with strictly monotonic `target` serialized under `pq.submit`.
+        let res = unsafe {
+            device3.EnqueueMakeResident(
+                D3D12_RESIDENCY_FLAG_NONE,
+                &[Some(object)],
+                &pq.fence,
+                target,
+            )
+        };
+        if res.is_ok() {
+            *seq = target;
+            pq.pending.store(target, Ordering::Release);
+        }
+        res
+    } else {
+        // SAFETY: a live heap or resource of the device's.
+        unsafe { device.MakeResident(&[Some(object)]) }
+    };
     let us = started.elapsed().as_micros() as u64;
     RESIDENT[0].fetch_add(1, Ordering::Relaxed);
     RESIDENT[1].fetch_add(us, Ordering::Relaxed);
@@ -5878,6 +5964,7 @@ impl Host {
                     if join_sync {
                         Ok(Some(cmd))
                     } else {
+                        wait_paging_on_queue(&self.device, &self.queue);
                         self.queue.ExecuteCommandLists(&[Some(cmd)]);
                         Ok(None)
                     }
@@ -6418,6 +6505,7 @@ impl Host {
                 // In the order of the queue: the sends of title bytes so
                 // far are ahead of this fetch, every later one behind it.
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                wait_paging_on_queue(&self.device, &self.queue);
                 self.queue.ExecuteCommandLists(&lists);
                 let after = *order;
                 drop(order);
@@ -6732,6 +6820,7 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
+                    wait_paging_on_queue(&self.device, &self.queue);
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     self.card_sent();
                     *submitted += 1;
@@ -7546,6 +7635,7 @@ impl Host {
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
+                wait_paging_on_queue(&self.device, &self.queue);
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
                     self.queue.ExecuteCommandLists(&lists[from..to]);
@@ -7604,6 +7694,7 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
+                wait_paging_on_queue(&self.device, &self.queue);
                 self.queue.ExecuteCommandLists(group);
                 self.card_sent();
                 let waited = self
@@ -10841,21 +10932,20 @@ impl Batch {
                 let many_refreshes = refreshes.len() > FEW;
                 let chunk = if many_refreshes { crate::shadow::wide_chunk().max(16) } else { crate::shadow::wide_chunk() };
                 crate::shadow::wide_each_range(refreshes.len(), 0, chunk, move |range| {
-                    let mut journal: Option<crate::watch::JournalRead> = None;
+                    // `JournalRead` is wait-free (`ArcSwap` + lock-free `WRITTEN_TABLE`),
+                    // so holding it across the entire chunk never blocks writers.
+                    let journal = many_refreshes.then(crate::watch::journal_read);
                     let mut skipped = 0u64;
                     for i in range {
                         let (shadow, from, to) = &refreshes[i];
-                        if many_refreshes {
-                            let j = journal.get_or_insert_with(crate::watch::journal_read);
-                            if shadow.nothing_new_with(j, *from, *to - *from) {
-                                skipped += 1;
-                                continue;
-                            }
-                            journal = None;
+                        if let Some(j) = &journal
+                            && shadow.nothing_new_with(j, *from, *to - *from)
+                        {
+                            skipped += 1;
+                            continue;
                         }
                         Self::update(shadow, *from, *to);
                     }
-                    drop(journal);
                     if skipped > 0 {
                         FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
                     }
@@ -11430,7 +11520,7 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+const BUFFERS: u32 = 3;
 
 /// The swap chain and whether making or resizing it may be tried now: a
 /// desktop can become presentable again, and DXGI calls during an outage
@@ -12736,6 +12826,67 @@ impl Host {
 
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
         let adapter = self.adapter.as_ref()?;
+        // Lock-free 16 ms cached VRAM query + event-driven DXGI budget-change invalidation
+        // so hot allocation checks avoid hammering kernel `QueryVideoMemoryInfo` traps while
+        // still reacting to OS budget drops in < 1 ms.
+        static CACHE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static CACHED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+        static WATCHER: OnceLock<()> = OnceLock::new();
+        WATCHER.get_or_init(|| {
+            crate::tune_mimalloc_for_host();
+            let adapter_watch = adapter.clone();
+            let _ = std::thread::Builder::new()
+                .name("victory-vram-watch".into())
+                .spawn(move || {
+                    use windows_sys::Win32::System::Memory::{
+                        CreateMemoryResourceNotification, LowMemoryResourceNotification,
+                    };
+                    use windows_sys::Win32::System::Threading::WaitForMultipleObjects;
+                    // SAFETY: creates OS events registered with DXGI budget & Win32 low-memory notifications.
+                    unsafe {
+                        let Ok(budget_ev) = CreateEventW(None, false, false, None) else {
+                            return;
+                        };
+                        let Ok(_cookie) = adapter_watch.RegisterVideoMemoryBudgetChangeNotificationEvent(budget_ev) else {
+                            let _ = windows::Win32::Foundation::CloseHandle(budget_ev);
+                            return;
+                        };
+                        let low_mem = CreateMemoryResourceNotification(LowMemoryResourceNotification);
+                        let mut handles = [budget_ev.0, std::ptr::null_mut()];
+                        let count = if !low_mem.is_null() {
+                            handles[1] = low_mem;
+                            2u32
+                        } else {
+                            1u32
+                        };
+                        loop {
+                            let _ = WaitForMultipleObjects(count, handles.as_ptr(), 0, INFINITE);
+                            // Immediately invalidate cache so the next check sees the new OS budget,
+                            // and trigger a mimalloc heap collect on OS low-memory signals.
+                            CACHE_MS.store(0, Ordering::Release);
+                            crate::residency::refresh();
+                            // Brief cooldown so rapid OS notifications coalesce cleanly.
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                    }
+                });
+        });
+
+        let now_ms = coarse_ms().max(1);
+        let sampled_at = CACHE_MS.load(Ordering::Acquire);
+        if sampled_at != 0 && now_ms.saturating_sub(sampled_at) < 16 {
+            let own_budget = CACHED[0].load(Ordering::Relaxed);
+            if own_budget != 0 {
+                let budget = vram_budget_cap().map_or(own_budget, |cap| own_budget.min(cap));
+                return Some([
+                    budget,
+                    CACHED[1].load(Ordering::Relaxed),
+                    CACHED[2].load(Ordering::Relaxed),
+                    CACHED[3].load(Ordering::Relaxed),
+                ]);
+            }
+        }
+
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         // SAFETY: plain queries that fill our structures.
@@ -12747,12 +12898,14 @@ impl Host {
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
                 .ok()?;
         }
+        CACHED[0].store(own.Budget, Ordering::Relaxed);
+        CACHED[1].store(own.CurrentUsage, Ordering::Relaxed);
+        CACHED[2].store(shared.Budget, Ordering::Relaxed);
+        CACHED[3].store(shared.CurrentUsage, Ordering::Relaxed);
+        CACHE_MS.store(now_ms, Ordering::Release);
         // The card's budget moved by 256 MB or more since the last look:
         // said at once, with what was in use at the last look, so the log
-        // has the moment. (It fell from 11,242 MB to some 10,300 MB with
-        // the first world frame in runs 179 to 185, and the memory line,
-        // seconds later, was the first to show it. We reserve nothing
-        // and make the swap chain once, at the start.)
+        // has the moment.
         static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
         let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
         let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));

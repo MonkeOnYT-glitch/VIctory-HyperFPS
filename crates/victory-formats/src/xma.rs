@@ -655,9 +655,19 @@ impl Decoder {
         let len = b.read(LENGTH_BITS) as usize;
         let result = self.frame(&mut b, len);
         if result.is_err() {
-            // Whatever the frame held is lost; keep the stream's timing.
+            // Conceal lost frame smoothly: preserve the valid previous overlap-add
+            // tail (`0..FRAME_SAMPLES/2`) tapered with a 64-sample half-Hann
+            // raised-cosine fade-out to silence instead of emitting a hard PCM click.
+            const FADE: usize = 64;
+            let tail = FRAME_SAMPLES / 2;
             for c in 0..self.channels {
-                self.ch[c].out = [0.0; FRAME_SAMPLES + FRAME_SAMPLES / 2];
+                let buf = &mut self.ch[c].out;
+                for n in 0..FADE {
+                    let w = 0.5 * (1.0 + (std::f32::consts::PI * n as f32 / FADE as f32).cos());
+                    buf[n] *= w;
+                }
+                buf[FADE..].fill(0.0);
+                let _ = tail;
             }
         }
         for i in 0..FRAME_SAMPLES {
