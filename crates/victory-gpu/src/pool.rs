@@ -60,6 +60,7 @@ fn resolve_texture_block_sizes(vram_budget: Option<u64>, env_mb: Option<u64>) ->
         return (large, small);
     }
     match vram_budget {
+        Some(budget) if budget <= 10 * GIB => (8 * MIB, 4 * MIB),
         Some(budget) if budget <= 12 * GIB => (16 * MIB, 8 * MIB),
         Some(budget) if budget < 20 * GIB => (32 * MIB, 16 * MIB),
         _ => (BLOCK, 16 * MIB),
@@ -93,7 +94,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let mut limit = if host_low { SPARE } else { spares(memory, crate::host::keep_freed() && !pressure) };
     if tight {
         let over_80 = memory.is_some_and(|[budget, used, ..]| u128::from(used) * 100 >= u128::from(budget) * 80);
-        limit = if pressure || host_low || over_80 { 1 } else { limit.min(SPARE_KEPT_TIGHT) };
+        limit = if pressure || host_low || over_80 { 0 } else { limit.min(SPARE_KEPT_TIGHT) };
     }
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
@@ -2218,8 +2219,8 @@ mod tests {
     fn adaptive_texture_block_sizes_follow_vram_budget() {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
-        assert_eq!(resolve_texture_block_sizes(Some(8 * GIB), None), (16 * MIB, 8 * MIB));
-        assert_eq!(resolve_texture_block_sizes(Some(10 * GIB), None), (16 * MIB, 8 * MIB));
+        assert_eq!(resolve_texture_block_sizes(Some(8 * GIB), None), (8 * MIB, 4 * MIB));
+        assert_eq!(resolve_texture_block_sizes(Some(10 * GIB), None), (8 * MIB, 4 * MIB));
         assert_eq!(resolve_texture_block_sizes(Some(12 * GIB), None), (16 * MIB, 8 * MIB));
         assert_eq!(resolve_texture_block_sizes(Some(16 * GIB), None), (32 * MIB, 16 * MIB));
         assert_eq!(resolve_texture_block_sizes(Some(24 * GIB), None), (64 * MIB, 16 * MIB));
