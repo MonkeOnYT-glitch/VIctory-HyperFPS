@@ -659,7 +659,8 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
         return None;
     }
-    let made = host.mapped_card_buffer(size, true);
+    // Trap T4a guard: never allow UAVs on ReBAR GPU_UPLOAD heaps.
+    let made = host.mapped_card_buffer(size, false);
     if made.is_none() {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
     }
@@ -800,8 +801,12 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
 /// memory's). Returns the bytes compared.
 pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize, (usize, u32, u32))) -> usize {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(|e| e.shadow.clone()).collect();
-    all.extend(LOOSE.write().unwrap_or_else(|e| e.into_inner()).values().cloned());
+    let mut all: Vec<Arc<Shadow>> = BUFFERS_SNAP
+        .load()
+        .iter()
+        .filter_map(|e| e.shadow.clone())
+        .collect();
+    all.extend(LOOSE.read().values().cloned());
     all.retain(|s| s.place.is_none() && s.watched.load(Ordering::Relaxed) == 1);
     all.sort_by_key(|s| s.id);
     let next = NEXT.load(Ordering::Relaxed);
@@ -2765,14 +2770,22 @@ pub(crate) fn merged_stats() -> [u64; 3] {
 
 /// The runs of bytes where `now` differs from `was` (of one length), as
 /// (offset, bytes) in order: every differing byte is in a run and no equal
-/// byte is.
+/// byte is. Uses AVX2 32-byte vector compares when available.
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    let n = now.len().min(was.len());
+    #[cfg(target_arch = "x86_64")]
+    if n >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: `avx2` is detected above and all loads stay strictly within `0..n`.
+        return unsafe { changed_runs_avx2(&now[..n], &was[..n]) };
+    }
+    changed_runs_scalar(&now[..n], &was[..n])
+}
+
+fn changed_runs_scalar(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     let n = now.len().min(was.len());
     let mut runs = Vec::new();
     let mut i = 0;
     while i < n {
-        // Equal bytes, many at a time while they last (a page looked at
-        // under a flight's writes hardly ever differs at all).
         while i + 512 <= n && now[i..i + 512] == was[i..i + 512] {
             i += 512;
         }
@@ -2788,6 +2801,65 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
         let first = i;
         while i < n && now[i] != was[i] {
             i += 1;
+        }
+        runs.push((first, i - first));
+    }
+    runs
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::*;
+    let n = now.len().min(was.len());
+    let np = now.as_ptr();
+    let wp = was.as_ptr();
+    let mut runs = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        // Skip equal 32-byte chunks at AVX2 throughput (~40-60 GB/s).
+        while i + 32 <= n {
+            // SAFETY: `i + 32 <= n` for both slices.
+            let eq = unsafe {
+                let a = _mm256_loadu_si256(np.add(i).cast::<__m256i>());
+                let b = _mm256_loadu_si256(wp.add(i).cast::<__m256i>());
+                _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32
+            };
+            if eq == u32::MAX {
+                i += 32;
+            } else {
+                i += (!eq).trailing_zeros() as usize;
+                break;
+            }
+        }
+        if i + 32 > n {
+            while i < n && now[i] == was[i] {
+                i += 1;
+            }
+        }
+        if i >= n {
+            break;
+        }
+        let first = i;
+        // Advance through differing bytes 32 at a time while all 32 differ.
+        while i + 32 <= n {
+            // SAFETY: `i + 32 <= n` for both slices.
+            let eq = unsafe {
+                let a = _mm256_loadu_si256(np.add(i).cast::<__m256i>());
+                let b = _mm256_loadu_si256(wp.add(i).cast::<__m256i>());
+                _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32
+            };
+            if eq == 0 {
+                i += 32;
+            } else {
+                i += eq.trailing_zeros() as usize;
+                break;
+            }
+        }
+        if i + 32 > n {
+            while i < n && now[i] != was[i] {
+                i += 1;
+            }
         }
         runs.push((first, i - first));
     }
@@ -3140,7 +3212,8 @@ fn wc_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         return None;
     }
-    let made = host.mapped_card_buffer(size, true);
+    // Trap T4a guard: never allow UAVs on ReBAR GPU_UPLOAD heaps.
+    let made = host.mapped_card_buffer(size, false);
     if made.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
     }
@@ -4017,7 +4090,7 @@ static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 #[cfg(feature = "diagnostics")]
 pub(crate) fn windows() -> [u64; 3] {
     let asked: u64 = {
-        let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let loose = LOOSE.read();
         loose
             .values()
             .map(|s| {
@@ -4041,7 +4114,7 @@ pub(crate) fn windows() -> [u64; 3] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_use() -> [u64; 8] {
     let mut out = [0u64; 8];
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read();
     for s in loose.values() {
         let copied = s.copied.read().unwrap_or_else(|e| e.into_inner());
         let pages = copied.pages.iter().filter(|&&at| at != 0).count() as u64;
@@ -4087,7 +4160,7 @@ pub(crate) fn let_go_idle() {
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
-        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = LOOSE.write();
         if map.is_empty() {
             return;
         }
@@ -4124,7 +4197,7 @@ pub(crate) fn let_go_idle() {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 6] {
     let (windows, window_bytes) = {
-        let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let loose = LOOSE.read();
         // Each copy once: a window may stand under several keys.
         let mut seen = std::collections::HashSet::new();
         let bytes: u64 = loose
@@ -6357,20 +6430,73 @@ struct Entry {
     shadow: Option<Arc<Shadow>>,
 }
 
-/// Title buffers by (start address, resource), with their copy once made.
-///
-/// Read by every view a draw names, on all recording threads at once, and
-/// written when a buffer comes, goes or gets its copy: readers share it.
-static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> = std::sync::RwLock::new(BTreeMap::new());
-
-fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
-    let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
-    // What threads remember of it ([`FOUND`]) is of before.
-    BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
-    map
+/// Compact sorted snapshot entry for wait-free RCU lookups over [`BUFFERS`]
+/// via [`arc_swap::ArcSwap`]: contiguous L1/L2 binary search with zero locks
+/// and zero `SeqCst`/`mfence` barriers on the 100k+/frame read hot path.
+#[derive(Clone)]
+struct BufferSnap {
+    start: u64,
+    end: u64,
+    shadow: Option<Arc<Shadow>>,
 }
 
-/// How often [`BUFFERS`] was taken to be changed.
+/// Authoritative title buffer map guarded by a fast `parking_lot::Mutex`.
+/// Mutations publish a fresh sorted snapshot to [`BUFFERS_SNAP`] on guard drop.
+static BUFFERS: parking_lot::Mutex<BTreeMap<(u64, usize), Entry>> = parking_lot::Mutex::new(BTreeMap::new());
+
+/// Wait-free RCU snapshot of [`BUFFERS`], sorted ascending by `(start, resource)`.
+static BUFFERS_SNAP: std::sync::LazyLock<arc_swap::ArcSwap<Vec<BufferSnap>>> =
+    std::sync::LazyLock::new(|| arc_swap::ArcSwap::from_pointee(Vec::new()));
+
+struct BuffersGuard<'a> {
+    map: parking_lot::MutexGuard<'a, BTreeMap<(u64, usize), Entry>>,
+}
+
+impl std::ops::Deref for BuffersGuard<'_> {
+    type Target = BTreeMap<(u64, usize), Entry>;
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl std::ops::DerefMut for BuffersGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.map
+    }
+}
+
+impl Drop for BuffersGuard<'_> {
+    fn drop(&mut self) {
+        let snap: Vec<BufferSnap> = self
+            .map
+            .iter()
+            .map(|(&(start, _), e)| BufferSnap {
+                start,
+                end: e.end,
+                shadow: e.shadow.clone(),
+            })
+            .collect();
+        BUFFERS_SNAP.store(Arc::new(snap));
+        BUFFERS_CHANGED.fetch_add(1, Ordering::Release);
+    }
+}
+
+fn buffers() -> BuffersGuard<'static> {
+    let map = BUFFERS.lock();
+    // Bump before mutation so any thread racing with `found()` invalidates its TLS entry.
+    BUFFERS_CHANGED.fetch_add(1, Ordering::Release);
+    BuffersGuard { map }
+}
+
+/// Wait-free binary search matching `map.range(..=(address, usize::MAX)).rev().take(64).find(|e| e.end >= end)`.
+#[inline]
+fn snap_find(snap: &[BufferSnap], address: u64, end: u64) -> Option<&BufferSnap> {
+    let hi = snap.partition_point(|e| e.start <= address);
+    let lo = hi.saturating_sub(64);
+    snap[lo..hi].iter().rev().find(|e| e.end >= end)
+}
+
+/// How often [`BUFFERS`] changed (published with `Release`, read with `Acquire`).
 static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
 
 /// Answers a thread remembers.
@@ -6399,17 +6525,16 @@ fn found_at(address: u64, len: u64) -> usize {
 }
 
 /// What this thread remembers of an ask, if nothing changed since.
+/// Uses `Acquire` loads (plain `MOV` on x86-64 — zero `mfence`/`SeqCst` stall).
+#[inline]
 fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+    let changed = BUFFERS_CHANGED.load(Ordering::Acquire);
     let shadow = FOUND.with(|f| {
         let f = f.borrow();
         let (a, n, at, shadow) = f.get(found_at(address, len))?;
         ((*a, *n, *at) == (address, len, changed)).then(|| shadow.upgrade()).flatten()
     })?;
-    // Whoever takes the map to let a copy go that nobody holds finds it held
-    // now, or had counted before: then it is not handed out.
-    std::sync::atomic::fence(Ordering::SeqCst);
-    (BUFFERS_CHANGED.load(Ordering::SeqCst) == changed).then_some(shadow)
+    (BUFFERS_CHANGED.load(Ordering::Acquire) == changed).then_some(shadow)
 }
 
 /// Remembers an answer given while `changed` was the count.
@@ -6421,10 +6546,6 @@ fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
         }
         f[found_at(address, len)] = (address, len, changed, Arc::downgrade(shadow));
     });
-}
-
-fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), Entry>> {
-    BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A title buffer exists at `start` (`len` bytes).
@@ -6447,12 +6568,14 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 /// its copy (diagnostics: which buffer a dropped program's root view names).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
-    buffers()
-        .range(..=(address, usize::MAX))
+    let snap = BUFFERS_SNAP.load();
+    let hi = snap.partition_point(|e| e.start <= address);
+    let lo = hi.saturating_sub(64);
+    snap[lo..hi]
+        .iter()
         .rev()
-        .take(64)
-        .find(|(_, e)| e.end > address)
-        .map(|(k, e)| (k.0, e.end - k.0))
+        .find(|e| e.end > address)
+        .map(|e| (e.start, e.end - e.start))
 }
 
 /// Title memory `[at, at + len)` is about to show something else or be
@@ -6463,7 +6586,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     let end = at.saturating_add(len);
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     {
-        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = LOOSE.write();
         let keys: Vec<(u64, u64)> = map
             .range((at.saturating_sub(WINDOW + reach()), 0)..(end, 0))
             .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
@@ -6491,8 +6614,12 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
 /// bytes, false) and the windows outside buffers that have a copy (start,
 /// bytes, true).
 pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
-    let mut spans: Vec<(u64, u64, bool)> = buffers_read().iter().map(|(key, entry)| (key.0, entry.end - key.0, false)).collect();
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let mut spans: Vec<(u64, u64, bool)> = BUFFERS_SNAP
+        .load()
+        .iter()
+        .map(|e| (e.start, e.end - e.start, false))
+        .collect();
+    let loose = LOOSE.read();
     spans.extend(loose.keys().map(|&(start, len)| (start, len, true)));
     spans
 }
@@ -6532,7 +6659,8 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
-    buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
+    let snap = BUFFERS_SNAP.load();
+    snap_find(&snap, address, end).and_then(|e| e.shadow.clone())
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
@@ -6542,19 +6670,19 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     }
     let end = address.checked_add(len.max(1))?;
     {
-        let map = buffers_read();
-        match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
-            // The copy is made already (nearly always).
-            Some((_, Entry { shadow: Some(shadow), .. })) => {
-                if quick {
-                    // (Nobody changes the map while this lock is held.)
-                    remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+        let epoch = BUFFERS_CHANGED.load(Ordering::Acquire);
+        let snap = BUFFERS_SNAP.load();
+        match snap_find(&snap, address, end) {
+            // The copy is made already (nearly always) — wait-free, zero locks.
+            Some(BufferSnap { shadow: Some(shadow), .. }) => {
+                if quick && BUFFERS_CHANGED.load(Ordering::Acquire) == epoch {
+                    remember(address, len, epoch, shadow);
                 }
                 return Some(shadow.clone());
             }
             Some(_) => {}
             None => {
-                drop(map);
+                drop(snap);
                 return loose(address, end, len <= 1, any);
             }
         }
@@ -6823,7 +6951,7 @@ fn fine() -> bool {
 /// which is copied once for each.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_cover() -> u64 {
-    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read();
     cover(loose.keys().copied())
 }
 
@@ -6856,17 +6984,19 @@ fn longest_tail(windows: impl Iterator<Item = (u64, u64)>, address: u64, end: u6
 /// Whether `[address, address + len)` lies in one title buffer.
 pub(crate) fn in_buffer(address: u64, len: u64) -> Option<(u64, u64)> {
     let end = address.checked_add(len)?;
-    let map = buffers_read();
-    let found = map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end);
-    found.map(|(k, e)| (k.0, e.end - k.0))
+    let snap = BUFFERS_SNAP.load();
+    snap_find(&snap, address, end).map(|e| (e.start, e.end - e.start))
 }
 
 /// Whether a title buffer of at most `most` bytes lies in `[address, address
 /// + len)`, all of it or in part.
 pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
-    let map = buffers_read();
-    map.range((address.saturating_sub(most), 0)..(address + len, 0))
-        .any(|(key, entry)| entry.end > address && entry.end - key.0 <= most)
+    let snap = BUFFERS_SNAP.load();
+    let lo_key = address.saturating_sub(most);
+    let hi_key = address.saturating_add(len);
+    let lo = snap.partition_point(|e| e.start < lo_key);
+    let hi = snap.partition_point(|e| e.start < hi_key);
+    snap[lo..hi].iter().any(|e| e.end > address && e.end - e.start <= most)
 }
 
 /// A copy of the memory `[start, start + len)` (an arena of
@@ -6928,7 +7058,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 }
 
 /// Copies of title memory outside buffers, by (start, length).
-static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
+static LOOSE: parking_lot::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = parking_lot::RwLock::new(BTreeMap::new());
 
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
@@ -6952,13 +7082,13 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     };
     // The window is there already (nearly always): readers share the lock.
     if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
-        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let map = LOOSE.read();
         if let Some(shadow) = map.get(&named) {
             note(shadow);
             return Some(shadow.clone());
         }
     }
-    let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let mut map = LOOSE.write();
     let (start, len) = if unsized_ask && tails() {
         let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
         longest_tail(there, address, end, reach()).unwrap_or_else(|| tail_of(address, end, reach()))
@@ -8130,17 +8260,12 @@ mod exact_tests {
 /// For device-removed reports: the copy of title memory whose host range
 /// starts closest below host GPU address `va`, and where `va` is in it.
 pub(crate) fn near(va: u64) -> String {
-    let mut all: Vec<(u64, u64, u64)> = buffers()
-        .values()
+    let mut all: Vec<(u64, u64, u64)> = BUFFERS_SNAP
+        .load()
+        .iter()
         .filter_map(|e| e.shadow.as_deref().map(|s| (s.gpu, s.start, s.len)))
         .collect();
-    all.extend(
-        LOOSE
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .map(|s| (s.gpu, s.start, s.len)),
-    );
+    all.extend(LOOSE.read().values().map(|s| (s.gpu, s.start, s.len)));
     let below = all.iter().filter(|c| c.0 <= va).max();
     let above = all.iter().filter(|c| c.0 > va).min();
     let mut text = match below {

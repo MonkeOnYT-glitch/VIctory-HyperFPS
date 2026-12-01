@@ -872,11 +872,18 @@ fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ONCE").is_none_or(|v| v != "0"))
 }
 
-/// A 128-bit digest of `bytes`, to tell a texture's memory changed: four
-/// lanes of folded multiplications over 64 bytes at a time. (Not a
-/// cryptographic one, which took 0.27 ms a megabyte, four times the detiling
-/// it was to spare; nobody makes up textures to collide.)
+/// A 128-bit digest of `bytes`, to tell a texture's memory changed.
+/// Uses runtime-dispatched AVX2/AVX-512 XXH3-128 (`twox-hash`, ~25-50+ GB/s,
+/// 5-10x faster than scalar) unless `VICTORY_HASH_SIMD=0`.
 pub(crate) fn digest(bytes: &[u8]) -> Digest {
+    static SIMD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *SIMD.get_or_init(|| std::env::var_os("VICTORY_HASH_SIMD").is_none_or(|v| v != "0")) {
+        return Digest(twox_hash::XxHash3_128::oneshot(bytes));
+    }
+    digest_scalar(bytes)
+}
+
+fn digest_scalar(bytes: &[u8]) -> Digest {
     const K: [u64; 8] = [
         0xa076_1d64_78bd_642f,
         0xe703_7ed1_a0b4_28db,

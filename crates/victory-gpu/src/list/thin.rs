@@ -28,9 +28,10 @@
 //! not run any further.
 
 use super::*;
+use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use crate::descriptor::RtvRecord;
 use crate::draw::{IndexView, VertexView};
@@ -197,20 +198,32 @@ impl Front {
     }
 
     /// [`Self::put`] of some words and then the bytes of some things.
+    /// Avoids zero-filling bytes that are immediately overwritten by `copy_nonoverlapping`.
     fn put_with(&mut self, op: u64, args: &[u64], blobs: &[&[u8]]) {
         if self.closed || self.recording.is_none() {
             return;
         }
         let at = self.words.len();
+        let extra_words: usize = blobs.iter().map(|b| b.len().div_ceil(8)).sum();
+        self.words.reserve(1 + args.len() + extra_words);
         self.words.push(0);
         self.words.extend_from_slice(args);
         for blob in blobs {
+            let nwords = blob.len().div_ceil(8);
+            if nwords == 0 {
+                continue;
+            }
             let from = self.words.len();
-            self.words.resize(from + blob.len().div_ceil(8), 0);
-            // SAFETY: the words just made hold the bytes; plain data.
+            // SAFETY: reserved above; we write all `blob.len()` bytes and zero only
+            // the trailing partial `u64` word when `blob.len()` is not 8-byte aligned.
             unsafe {
-                std::ptr::copy_nonoverlapping(blob.as_ptr(), self.words.as_mut_ptr().add(from).cast(), blob.len())
-            };
+                let dst = self.words.as_mut_ptr().add(from);
+                if !blob.len().is_multiple_of(8) {
+                    dst.add(nwords - 1).write(0);
+                }
+                std::ptr::copy_nonoverlapping(blob.as_ptr(), dst.cast::<u8>(), blob.len());
+                self.words.set_len(from + nwords);
+            }
         }
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
@@ -226,7 +239,7 @@ impl Front {
         if self.words.is_empty() {
             return;
         }
-        let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
+        let fresh = take_words();
         let words = std::mem::replace(&mut self.words, fresh);
         CHUNKS.fetch_add(1, Relaxed);
         let schedule = {
@@ -267,8 +280,21 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
-fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+thread_local! {
+    /// Small thread-local cache of recycled command-stream word buffers so recording
+    /// threads avoid contending on global [`WORDS`] on every chunk handoff.
+    static LOCAL_WORDS: std::cell::RefCell<Vec<Vec<u64>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_words() -> Vec<u64> {
+    if let Some(v) = LOCAL_WORDS.with(|c| c.borrow_mut().pop()) {
+        return v;
+    }
+    held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256))
+}
+
+fn held<T>(m: &Mutex<T>) -> parking_lot::MutexGuard<'_, T> {
+    m.lock()
 }
 
 /// One recording of a title list: what was written of it and not translated
@@ -322,7 +348,7 @@ impl Recording {
     pub(crate) fn wait(&self) {
         let mut inner = held(&self.inner);
         while !self.done() {
-            inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
+            self.moved.wait(&mut inner);
         }
     }
 
@@ -357,7 +383,7 @@ impl Recording {
         let target = inner.handed;
         inner.waiters += 1;
         while inner.translated < target {
-            inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
+            self.moved.wait(&mut inner);
         }
         inner.waiters -= 1;
     }
@@ -463,7 +489,7 @@ impl Recording {
 
 impl Drop for Recording {
     fn drop(&mut self) {
-        let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        let inner = self.inner.get_mut();
         give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
         if let Some(v) = inner.views.take() {
             crate::descriptor::host::give_list_views(v);
@@ -480,10 +506,35 @@ impl Drop for Recording {
 }
 
 fn give_back(streams: Vec<Vec<u64>>) {
+    let pressured = crate::residency::pressured();
+    let global_cap = if pressured { 32 } else { 256 };
+    let local_cap = if pressured { 0 } else { 4 };
+    let mut overflow = Vec::new();
+    LOCAL_WORDS.with(|c| {
+        let mut local = c.borrow_mut();
+        if pressured {
+            local.clear();
+        }
+        for mut s in streams {
+            if s.capacity() <= 16 * CHUNK {
+                s.clear();
+                if local.len() < local_cap {
+                    local.push(s);
+                } else {
+                    overflow.push(s);
+                }
+            }
+        }
+    });
+    if overflow.is_empty() {
+        return;
+    }
     let mut words = held(&WORDS);
-    for mut s in streams {
-        if words.len() < 1024 && s.capacity() <= 16 * CHUNK {
-            s.clear();
+    if pressured && words.len() > global_cap {
+        words.truncate(global_cap);
+    }
+    for s in overflow {
+        if words.len() < global_cap {
             words.push(s);
         }
     }
@@ -526,7 +577,7 @@ fn start() {
                     loop {
                         match ready.pop_front() {
                             Some(r) => break r,
-                            None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
+                            None => WORK.wait(&mut ready),
                         }
                     }
                 };
@@ -938,7 +989,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             let block = *unsafe { Box::from_raw(w[0] as *mut Upload) };
             // SAFETY: a list of ours.
             let uploads = unsafe { &(*list.cast::<List>()).uploads };
-            held(uploads).push(block);
+            uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
             continue;
         }
         if op == EXTERNAL {
@@ -1152,10 +1203,10 @@ mod tests {
             std::thread::spawn(move || {
                 loop {
                     let next = {
-                        let ready = held(&READY);
-                        let (mut ready, _) = WORK
-                            .wait_timeout_while(ready, std::time::Duration::from_millis(10), |r| r.is_empty())
-                            .unwrap_or_else(|e| e.into_inner());
+                        let mut ready = held(&READY);
+                        if ready.is_empty() {
+                            WORK.wait_for(&mut ready, std::time::Duration::from_millis(10));
+                        }
                         ready.pop_front()
                     };
                     match next {

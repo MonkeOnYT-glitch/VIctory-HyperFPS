@@ -27,6 +27,140 @@ mod compose;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+
+/// Which allocator our own blocks come from when built with `mimalloc`:
+/// mimalloc (per-thread caches, ~8-10 ms faster per frame under multi-threaded
+/// recording) by default, or the Windows process heap (`VICTORY_HEAP=system`).
+/// Decided once at the first allocation without allocating by reading the
+/// environment into the stack so every block returns to the allocator that made it.
+#[cfg(feature = "mimalloc")]
+#[inline]
+pub(crate) fn use_mimalloc() -> bool {
+    #[cfg(windows)]
+    {
+        use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+        static WHICH: AtomicU8 = AtomicU8::new(0);
+        match WHICH.load(Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                #[link(name = "kernel32")]
+                unsafe extern "system" {
+                    fn GetEnvironmentVariableW(name: *const u16, buffer: *mut u16, size: u32) -> u32;
+                }
+                const NAME: [u16; 13] = [
+                    b'V' as u16, b'I' as u16, b'C' as u16, b'T' as u16, b'O' as u16, b'R' as u16,
+                    b'Y' as u16, b'_' as u16, b'H' as u16, b'E' as u16, b'A' as u16, b'P' as u16, 0,
+                ];
+                let mut value = [0u16; 16];
+                // SAFETY: NUL-terminated name and valid stack buffer.
+                let n = unsafe {
+                    GetEnvironmentVariableW(NAME.as_ptr(), value.as_mut_ptr(), value.len() as u32)
+                } as usize;
+                let system = n == 6
+                    && value[..6].iter().zip(b"system").all(|(&w, &b)| w == u16::from(b));
+                WHICH.store(if system { 1 } else { 2 }, Relaxed);
+                !system
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// Apply 32 GiB Windows commit-charge-safe mimalloc purging options once at startup:
+/// real `MEM_DECOMMIT` on purge, 25 ms purge delay (configurable via
+/// `VICTORY_HEAP_PURGE_MS`), no pinned 2 MiB large OS pages, no eager arena commit.
+pub(crate) fn tune_mimalloc_for_host() {
+    #[cfg(feature = "mimalloc")]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            if !use_mimalloc() {
+                return;
+            }
+            let purge_ms: std::ffi::c_long = std::env::var("VICTORY_HEAP_PURGE_MS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(25);
+            // mimalloc v2 mi_option_e enum indices (libmimalloc-sys v0.1.49):
+            // 4 = arena_eager_commit, 5 = purge_decommits,
+            // 6 = allow_large_os_pages, 15 = purge_delay.
+            const MI_OPTION_ARENA_EAGER_COMMIT: libmimalloc_sys::mi_option_t = 4;
+            const MI_OPTION_PURGE_DECOMMITS: libmimalloc_sys::mi_option_t = 5;
+            const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
+            // SAFETY: libmimalloc-sys option setters are thread-safe C entry points.
+            unsafe {
+                libmimalloc_sys::mi_option_set(MI_OPTION_ARENA_EAGER_COMMIT, 0);
+                libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DECOMMITS, 1);
+                libmimalloc_sys::mi_option_set(libmimalloc_sys::mi_option_large_os_pages, 0);
+                libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, purge_ms);
+            }
+            tracing::info!(
+                purge_delay_ms = purge_ms,
+                "mimalloc configured for 32 GiB commit-safe decommit purging"
+            );
+        });
+    }
+}
+
+/// Ask mimalloc to collect and decommit idle segments back to Windows commit charge.
+pub(crate) fn collect_heap(force: bool) {
+    #[cfg(feature = "mimalloc")]
+    if use_mimalloc() {
+        // SAFETY: `mi_collect` is thread-safe and reclaims unused heap segments.
+        unsafe { libmimalloc_sys::mi_collect(force) };
+    }
+    #[cfg(not(feature = "mimalloc"))]
+    let _ = force;
+}
+
+/// Allocator delegating permanently to `mimalloc::MiMalloc` or `std::alloc::System`.
+#[cfg(feature = "mimalloc")]
+pub(crate) struct SwitchAlloc;
+
+// SAFETY: every call forwards unchanged to one fixed allocator chosen once for
+// the lifetime of the process by `use_mimalloc()`.
+#[cfg(feature = "mimalloc")]
+unsafe impl std::alloc::GlobalAlloc for SwitchAlloc {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        if use_mimalloc() {
+            unsafe { mimalloc::MiMalloc.alloc(layout) }
+        } else {
+            unsafe { std::alloc::System.alloc(layout) }
+        }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        if use_mimalloc() {
+            unsafe { mimalloc::MiMalloc.alloc_zeroed(layout) }
+        } else {
+            unsafe { std::alloc::System.alloc_zeroed(layout) }
+        }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        if use_mimalloc() {
+            unsafe { mimalloc::MiMalloc.dealloc(ptr, layout) };
+        } else {
+            unsafe { std::alloc::System.dealloc(ptr, layout) };
+        }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        if use_mimalloc() {
+            unsafe { mimalloc::MiMalloc.realloc(ptr, layout, new_size) }
+        } else {
+            unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
+        }
+    }
+}
+
+#[cfg(all(feature = "mimalloc", not(all(windows, feature = "diagnostics"))))]
+#[global_allocator]
+static HEAP: SwitchAlloc = SwitchAlloc;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]

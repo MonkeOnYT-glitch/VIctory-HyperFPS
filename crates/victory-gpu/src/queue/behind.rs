@@ -44,10 +44,86 @@
 //! ([`frames_most`]), and a submission when at most [`runs_most`] are in the
 //! line.
 
+use parking_lot::{Condvar as PlCondvar, Mutex as PlMutex, MutexGuard as PlMutexGuard};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+#[cfg(test)]
+use std::sync::{Condvar, Mutex};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+struct HighResWake {
+    event: windows_sys::Win32::Foundation::HANDLE,
+    timer: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+// SAFETY: Win32 event and waitable timer handles are thread-safe kernel objects.
+unsafe impl Send for HighResWake {}
+#[cfg(windows)]
+unsafe impl Sync for HighResWake {}
+
+#[cfg(windows)]
+impl HighResWake {
+    fn new() -> Option<Self> {
+        use windows_sys::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW,
+        };
+        const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+        // SAFETY: valid null-named auto-reset event and high-resolution waitable timer.
+        unsafe {
+            let event = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+            if event.is_null() {
+                return None;
+            }
+            let timer = CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            );
+            if timer.is_null() {
+                windows_sys::Win32::Foundation::CloseHandle(event);
+                return None;
+            }
+            Some(Self { event, timer })
+        }
+    }
+
+    #[inline]
+    fn notify(&self) {
+        // SAFETY: valid event handle kept alive for the lifetime of `HighResWake`.
+        unsafe {
+            windows_sys::Win32::System::Threading::SetEvent(self.event);
+        }
+    }
+
+    /// Wait up to `us` microseconds with ~0.5 ms high-resolution timer precision,
+    /// waking immediately (< 2 us) if `notify()` is called.
+    fn wait_us(&self, us: i64) {
+        use windows_sys::Win32::System::Threading::{INFINITE, SetWaitableTimerEx, WaitForMultipleObjects};
+        // Negative relative time in 100-nanosecond intervals.
+        let due: i64 = -us.saturating_mul(10);
+        let handles = [self.event, self.timer];
+        // SAFETY: valid timer and event handles owned by `self`.
+        unsafe {
+            SetWaitableTimerEx(self.timer, &due, 0, None, std::ptr::null(), std::ptr::null(), 0);
+            WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResWake {
+    fn drop(&mut self) {
+        // SAFETY: valid kernel handles owned exclusively by `self`.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.timer);
+            windows_sys::Win32::Foundation::CloseHandle(self.event);
+        }
+    }
+}
 
 use super::This;
 
@@ -152,17 +228,21 @@ impl<W> State<W> {
 
 /// See the module's text.
 pub(super) struct Lane<W: Work> {
-    state: Mutex<State<W>>,
+    state: PlMutex<State<W>>,
     /// Something to look at.
-    work: Condvar,
+    work: PlCondvar,
     /// Something was done, or a look at the line ended.
-    moved: Condvar,
+    moved: PlCondvar,
+    /// High-resolution waitable timer + event to avoid Windows' 15.6 ms coarse
+    /// sleep tick when polling CPU-written memory waits.
+    #[cfg(windows)]
+    hi_wake: OnceLock<Option<HighResWake>>,
 }
 
 impl<W: Work> Lane<W> {
     pub(super) const fn new() -> Self {
         Lane {
-            state: Mutex::new(State {
+            state: PlMutex::new(State {
                 items: VecDeque::new(),
                 next: 0,
                 running: None,
@@ -172,13 +252,24 @@ impl<W: Work> Lane<W> {
                 runs: 0,
                 floors: Vec::new(),
             }),
-            work: Condvar::new(),
-            moved: Condvar::new(),
+            work: PlCondvar::new(),
+            moved: PlCondvar::new(),
+            #[cfg(windows)]
+            hi_wake: OnceLock::new(),
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, State<W>> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> PlMutexGuard<'_, State<W>> {
+        self.state.lock()
+    }
+
+    #[inline]
+    fn notify_work(&self) {
+        self.work.notify_one();
+        #[cfg(windows)]
+        if let Some(Some(hw)) = self.hi_wake.get() {
+            hw.notify();
+        }
     }
 
     fn put(state: &mut State<W>, queue: usize, what: W, mark: u64) {
@@ -199,7 +290,7 @@ impl<W: Work> Lane<W> {
         }
         state.asked += 1;
         drop(state);
-        self.work.notify_one();
+        self.notify_work();
     }
 
     /// Adds `what` if `queue` has anything in the line or being done (or
@@ -214,7 +305,7 @@ impl<W: Work> Lane<W> {
         }
         state.asked += 1;
         drop(state);
-        self.work.notify_one();
+        self.notify_work();
     }
 
     /// Has the line looked at: something an entry stands at may have moved.
@@ -225,7 +316,7 @@ impl<W: Work> Lane<W> {
         }
         state.asked += 1;
         drop(state);
-        self.work.notify_one();
+        self.notify_work();
     }
 
     /// Waits until everything in the line that is free to run has been done
@@ -240,9 +331,9 @@ impl<W: Work> Lane<W> {
         }
         state.asked += 1;
         let ticket = state.asked;
-        self.work.notify_one();
+        self.notify_work();
         while state.served < ticket {
-            state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
+            self.moved.wait(&mut state);
         }
     }
 
@@ -250,7 +341,7 @@ impl<W: Work> Lane<W> {
     pub(super) fn wait_presents(&self, most: usize) {
         let mut state = self.lock();
         while state.presents > most {
-            state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
+            self.moved.wait(&mut state);
         }
     }
 
@@ -259,25 +350,32 @@ impl<W: Work> Lane<W> {
     pub(super) fn wait_runs(&self, most: usize) {
         let mut state = self.lock();
         while state.runs > most && state.served < state.asked {
-            state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
+            self.moved.wait(&mut state);
         }
     }
 
     /// Looks at the line for as long as the process runs.
     fn serve(&self) -> ! {
+        #[cfg(windows)]
+        let hw = self.hi_wake.get_or_init(HighResWake::new).as_ref();
         loop {
             let (asked, limit) = {
                 let mut state = self.lock();
                 while state.asked == state.served {
                     if state.items.is_empty() {
-                        state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
+                        self.work.wait(&mut state);
                     } else {
-                        // It stands at something the CPU may write without
-                        // a call of ours.
-                        let (back, out) =
-                            self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
-                        state = back;
-                        if out.timed_out() {
+                        // It stands at something the CPU may write without a call of ours.
+                        // Use a 500 us high-res waitable timer + wake event on Windows so
+                        // we never stall on the 15.6 ms OS timer tick.
+                        #[cfg(windows)]
+                        if let Some(hw) = hw {
+                            drop(state);
+                            hw.wait_us(500);
+                            state = self.lock();
+                            break;
+                        }
+                        if self.work.wait_for(&mut state, Duration::from_millis(1)).timed_out() {
                             break;
                         }
                     }
@@ -313,13 +411,16 @@ impl<W: Work> Lane<W> {
     /// Does one entry: the oldest that is the first of its queue and free to
     /// run. Whether there was one. Only one thread calls this.
     fn step(&self, limit: u64) -> bool {
-        // Each queue's first entry, oldest first.
+        // Each queue's first entry, oldest first, plus whether a present is queued.
         let mut heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
-        // Whether one of them stands for others not known yet.
         let mut folded = false;
+        let mut has_shows = false;
         {
             let state = self.lock();
             for e in state.items.iter().take_while(|e| e.number < limit) {
+                if e.what.shows() {
+                    has_shows = true;
+                }
                 if !heads.iter().any(|h| h.1 == e.queue) {
                     heads.push((e.number, e.queue, e.what.ask(), e.what.shows()));
                     folded |= e.what.folded();
@@ -339,13 +440,8 @@ impl<W: Work> Lane<W> {
             None => {
                 // Nothing is free to run. With a present in the line the
                 // oldest goes on regardless: a wait is not kept across
-                // frames (`super::present`). (Not while there is work whose
-                // parts are not known: it may be what is waited for.)
-                if folded {
-                    return false;
-                }
-                let state = self.lock();
-                if !super::forces() || !state.items.iter().any(|e| e.number < limit && e.what.shows()) {
+                // frames (`super::present`).
+                if folded || !super::forces() || !has_shows {
                     return false;
                 }
                 (first, true)
