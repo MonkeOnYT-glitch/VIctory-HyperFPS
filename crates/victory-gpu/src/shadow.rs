@@ -294,7 +294,7 @@ fn card_limits() -> (u64, u64) {
     *LIMITS.get_or_init(|| {
         let env_mb = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
         let vram_budget = crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
-        let (mut min_bytes, mut max_bytes) = resolve_card_limits(
+        let (mut min_bytes, max_bytes) = resolve_card_limits(
             vram_budget,
             env_mb("VICTORY_CARD_BUFFERS_MIN_MB"),
             env_mb("VICTORY_CARD_BUFFERS_MB"),
@@ -304,22 +304,10 @@ fn card_limits() -> (u64, u64) {
         // buffer. Copies under 1 MiB are nearly all there are and few bytes;
         // in the PC's memory every load, store and atomic a shader does on
         // them crosses the bus.
-        //
-        // On <= 10 GiB VRAM budgets (8 GB cards), putting ~3,400 tiny 64-256 KiB
-        // buffers on the card consumes ~960 MB VRAM and triggers ~400 GPU
-        // compare passes + WDDM paging stalls. Clamp to a 512 KiB floor and
-        // 512 MiB cap on <= 10 GiB budgets unless `VICTORY_CARD_BUFFERS_FORCE_MIN_KB=1`
-        // or explicit `VICTORY_CARD_BUFFERS_MB` is set.
-        let tight_8gb = vram_budget.is_some_and(|b| b <= (10u64 << 30));
-        let force_min_kb = std::env::var_os("VICTORY_CARD_BUFFERS_FORCE_MIN_KB").is_some_and(|v| v == "1");
-        if tight_8gb && env_mb("VICTORY_CARD_BUFFERS_MB").is_none() {
-            max_bytes = max_bytes.min(512 << 20);
-        }
         if let Some(kib) = std::env::var("VICTORY_CARD_BUFFERS_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok())
             && kib > 0
         {
-            let eff_kib = if tight_8gb && !force_min_kb { kib.max(512) } else { kib };
-            min_bytes = eff_kib << 10;
+            min_bytes = kib << 10;
         }
         if card_all() {
             min_bytes = 0;
