@@ -491,7 +491,119 @@ const EARLY_FILE: &str = "early-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
 
+/// Whether to prefer Windows 11 inbox `ID3D12Device9::CreateShaderCacheSession`
+/// (16 MiB hard RAM cap, incremental disk persistence, zero monolithic
+/// `host-pipelines.bin` mapping or multi-second `Serialize()` stalls) over
+/// legacy `ID3D12PipelineLibrary1` (`VICTORY_PSO_CACHE=session|library`,
+/// default `session`).
+fn use_shader_cache_session() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_PSO_CACHE")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "library" | "0" | "off" | "false"))
+    })
+}
+
+/// Stable application cache session GUID for Victory PSO blobs.
+const SHADER_CACHE_GUID: windows::core::GUID =
+    windows::core::GUID::from_u128(0x7c5a_8431_9f22_4d1a_9b6e_04a1_55f8_1201);
+
+struct CacheSession {
+    session: ID3D12ShaderCacheSession,
+}
+
+// SAFETY: `ID3D12ShaderCacheSession` is documented thread-safe for concurrent
+// `FindValue` and `StoreValue` calls across worker threads.
+unsafe impl Send for CacheSession {}
+unsafe impl Sync for CacheSession {}
+
+impl CacheSession {
+    fn open(device: &ID3D12Device) -> Option<Self> {
+        let dev9: ID3D12Device9 = device.cast().ok()?;
+        let desc = D3D12_SHADER_CACHE_SESSION_DESC {
+            Identifier: SHADER_CACHE_GUID,
+            Mode: D3D12_SHADER_CACHE_MODE_DISK,
+            Flags: D3D12_SHADER_CACHE_FLAG_DRIVER_VERSIONED,
+            MaximumInMemoryCacheSizeBytes: 16 << 20, // 16 MiB hard RAM cap
+            MaximumInMemoryCacheEntries: 4096,
+            MaximumValueFileSizeBytes: 2u32 << 30,   // 2 GiB incremental disk cap
+            Version: 1,
+        };
+        let mut session: Option<ID3D12ShaderCacheSession> = None;
+        // SAFETY: valid descriptor and out-pointer on a live `ID3D12Device9`.
+        match unsafe { dev9.CreateShaderCacheSession(&desc, &mut session) } {
+            Ok(()) => {
+                let session = session?;
+                tracing::info!(
+                    ram_cap_mb = 16,
+                    disk_cap_mb = 2048,
+                    "Win11 ID3D12Device9::CreateShaderCacheSession active (VICTORY_PSO_CACHE=library for legacy)"
+                );
+                Some(Self { session })
+            }
+            Err(e) => {
+                tracing::info!(error = %e, "ID3D12Device9::CreateShaderCacheSession unavailable; falling back to pipeline library");
+                None
+            }
+        }
+    }
+
+    fn find(&self, key: &[u8]) -> Option<Vec<u8>> {
+        let mut size = 0u32;
+        // SAFETY: querying value size with null output buffer per D3D12 spec.
+        unsafe {
+            self.session
+                .FindValue(key.as_ptr().cast(), key.len() as u32, std::ptr::null_mut(), &mut size)
+                .ok()?;
+        }
+        if size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        let mut out_size = size;
+        // SAFETY: `buf` holds `out_size` bytes for the returned cached PSO blob.
+        unsafe {
+            self.session
+                .FindValue(key.as_ptr().cast(), key.len() as u32, buf.as_mut_ptr().cast(), &mut out_size)
+                .ok()?;
+        }
+        buf.truncate(out_size as usize);
+        (!buf.is_empty()).then_some(buf)
+    }
+
+    fn store(&self, key: &[u8], pso: &ID3D12PipelineState) {
+        // SAFETY: `GetCachedBlob` returns a driver-owned COM blob for this PSO.
+        let Ok(blob) = (unsafe { pso.GetCachedBlob() }) else {
+            return;
+        };
+        // SAFETY: valid blob pointer and size for the lifetime of `blob`.
+        let (ptr, len) = unsafe { (blob.GetBufferPointer(), blob.GetBufferSize()) };
+        if ptr.is_null() || len == 0 || len > u32::MAX as usize {
+            return;
+        }
+        // SAFETY: storing validated key + blob bytes into the OS shader cache session.
+        let _ = unsafe { self.session.StoreValue(key.as_ptr().cast(), key.len() as u32, ptr, len as u32) };
+    }
+}
+
+fn shader_cache_session() -> Option<&'static CacheSession> {
+    static SESSION: OnceLock<Option<CacheSession>> = OnceLock::new();
+    SESSION
+        .get_or_init(|| {
+            if !use_shader_cache_session() {
+                return None;
+            }
+            let host = crate::host::host()?;
+            CacheSession::open(&host.device)
+        })
+        .as_ref()
+}
+
 fn library() -> Option<&'static Library> {
+    if shader_cache_session().is_some() {
+        return None;
+    }
     static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
     LIBRARY
         .get_or_init(|| {
@@ -578,6 +690,50 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
         h.update(part);
     }
     h.finalize().to_hex()[..32].to_owned()
+}
+
+/// The pipeline named `name`: tries Win11 inbox `ID3D12ShaderCacheSession`
+/// first (16 MiB RAM cap, incremental disk persistence, zero `Serialize()`
+/// stalls), falling back cleanly to `ID3D12PipelineLibrary1` when session mode
+/// is disabled or unavailable.
+pub(crate) fn pipeline_cached(
+    name: &str,
+    load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+    mut create: impl FnMut(D3D12_CACHED_PIPELINE_STATE) -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    if !STATIC_SAMPLERS.get()
+        && let Some(session) = shader_cache_session()
+    {
+        let key = name.as_bytes();
+        let began = std::time::Instant::now();
+        if let Some(blob) = session.find(key) {
+            let cached = D3D12_CACHED_PIPELINE_STATE {
+                pCachedBlob: blob.as_ptr().cast(),
+                CachedBlobSizeInBytes: blob.len(),
+            };
+            let _call = call("session-load", name);
+            if let Ok(pso) = create(cached) {
+                LOADED.fetch_add(1, Ordering::Relaxed);
+                crate::host::trail(|| {
+                    let label = LABEL.with(|l| l.borrow().clone());
+                    format!("shader cache session: loaded {label} in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
+                });
+                return Ok(pso);
+            }
+        }
+        let pso = {
+            let _call = call("make", name);
+            create(D3D12_CACHED_PIPELINE_STATE::default())?
+        };
+        MADE.fetch_add(1, Ordering::Relaxed);
+        session.store(key, &pso);
+        crate::host::trail(|| {
+            let label = LABEL.with(|l| l.borrow().clone());
+            format!("shader cache session: compiled & stored {label} in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
+        });
+        return Ok(pso);
+    }
+    pipeline(name, load, || create(D3D12_CACHED_PIPELINE_STATE::default()))
 }
 
 /// The pipeline named `name`: loaded from the library by `load` if it is
@@ -728,6 +884,19 @@ fn store_waiting(library: &Library) {
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY_PRESSURED: std::time::Duration = std::time::Duration::from_secs(600);
+    if shader_cache_session().is_some() {
+        let Some(dir) = DIR.get() else { return };
+        if !now && !USED_CHANGED.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        if std::fs::create_dir_all(dir).is_ok() {
+            let used: Vec<String> = used().iter().flatten().cloned().collect();
+            let slow: Vec<String> = slow_ones().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
+            let _ = write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes());
+            let _ = write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes());
+        }
+        return;
+    }
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -1334,5 +1503,37 @@ mod tests {
         let final_bytes = std::fs::read(&target).unwrap();
         assert_eq!(final_bytes.len(), 4096);
         assert!(final_bytes.iter().all(|&b| b == final_bytes[0]));
+    }
+
+    #[test]
+    fn shader_cache_session_roundtrips_value_on_win11_d3d12_device9() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Ok(dev9) = host.device.cast::<ID3D12Device9>() else {
+            return;
+        };
+        let desc = D3D12_SHADER_CACHE_SESSION_DESC {
+            Identifier: windows::core::GUID::from_u128(0x7c5a_8431_9f22_4d1a_9b6e_04a1_55f8_9999),
+            Mode: D3D12_SHADER_CACHE_MODE_MEMORY,
+            Flags: D3D12_SHADER_CACHE_FLAG_NONE,
+            MaximumInMemoryCacheSizeBytes: 1 << 20,
+            MaximumInMemoryCacheEntries: 64,
+            MaximumValueFileSizeBytes: 0,
+            Version: 1,
+        };
+        let mut raw: Option<ID3D12ShaderCacheSession> = None;
+        unsafe { dev9.CreateShaderCacheSession(&desc, &mut raw) }.expect("CreateShaderCacheSession");
+        let session = CacheSession { session: raw.expect("session handle") };
+        let key = b"victory-test-pso-key-0001";
+        let val = b"cached-driver-pso-payload-bytes-1234567890";
+        assert!(session.find(key).is_none());
+        unsafe {
+            session
+                .session
+                .StoreValue(key.as_ptr().cast(), key.len() as u32, val.as_ptr().cast(), val.len() as u32)
+        }
+        .expect("StoreValue");
+        assert_eq!(session.find(key).as_deref(), Some(&val[..]));
     }
 }

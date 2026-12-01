@@ -633,19 +633,25 @@ impl HostPipeline {
             )
         };
         if compute.is_some() {
-            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
                 pRootSignature: unsafe { std::mem::transmute_copy(&root) },
                 CS: code(0),
                 ..Default::default()
             };
             let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
-            let made = super::library::pipeline(
+            let desc_ref = desc.clone();
+            let made = super::library::pipeline_cached(
                 &name,
                 // SAFETY: the description points at live data.
-                |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
-                // SAFETY: as above.
-                || unsafe { host.device.CreateComputePipelineState(&desc) },
+                |library, name| unsafe { library.LoadComputePipeline(name, &desc_ref) },
+                // SAFETY: as above; `cached` points to a live cached blob when present.
+                |cached| {
+                    desc.CachedPSO = cached;
+                    let res = unsafe { host.device.CreateComputePipelineState(&desc) };
+                    desc.CachedPSO = D3D12_CACHED_PIPELINE_STATE::default();
+                    res
+                },
             );
             let pso = match made {
                 Ok(pso) => pso,
@@ -811,26 +817,32 @@ impl HostPipeline {
                 &state,
             ),
         };
-        let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
+        let make = |desc: &mut D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
                 return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
             }
-            super::library::pipeline(
+            let desc_ref = desc.clone();
+            super::library::pipeline_cached(
                 name,
                 // SAFETY: the description points at live data.
-                |library, name| unsafe { library.LoadGraphicsPipeline(name, desc) },
-                // SAFETY: as above.
-                || unsafe { host.device.CreateGraphicsPipelineState(desc) },
+                |library, name| unsafe { library.LoadGraphicsPipeline(name, &desc_ref) },
+                // SAFETY: as above; `cached` points to a live cached blob when present.
+                |cached| {
+                    desc.CachedPSO = cached;
+                    let res = unsafe { host.device.CreateGraphicsPipelineState(desc) };
+                    desc.CachedPSO = D3D12_CACHED_PIPELINE_STATE::default();
+                    res
+                },
             )
         };
-        let mut made = make(&desc, &name(rect_gs.as_ref()));
+        let mut made = make(&mut desc, &name(rect_gs.as_ref()));
         if made.is_err() && rect_gs.is_some() {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");
             host.log_messages();
             desc.GS = D3D12_SHADER_BYTECODE::default();
             rect_gs = None;
-            made = make(&desc, &name(None));
+            made = make(&mut desc, &name(None));
         }
         let pso = match made {
             Ok(pso) => pso,
@@ -904,17 +916,36 @@ fn stream_pipeline<S>(
     name: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
+    #[repr(C)]
+    struct WithCached<T> {
+        base: std::mem::ManuallyDrop<T>,
+        cached: Sub<D3D12_CACHED_PIPELINE_STATE>,
+    }
     let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
         SizeInBytes: size_of::<S>(),
         pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
     };
     let device = device.cast::<ID3D12Device2>()?;
-    super::library::pipeline(
+    super::library::pipeline_cached(
         name,
         // SAFETY: the stream holds whole subobjects pointing at live data.
         |library, name| unsafe { library.LoadPipeline(name, &desc) },
-        // SAFETY: as above.
-        || unsafe { device.CreatePipelineState(&desc) },
+        // SAFETY: as above; attaches `CACHED_PSO` subobject when a cached blob is present.
+        |cached| {
+            if cached.CachedBlobSizeInBytes > 0 && !cached.pCachedBlob.is_null() {
+                let mut with_cached = WithCached {
+                    base: std::mem::ManuallyDrop::new(unsafe { std::ptr::read(stream) }),
+                    cached: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, cached),
+                };
+                let cdesc = D3D12_PIPELINE_STATE_STREAM_DESC {
+                    SizeInBytes: size_of::<WithCached<S>>(),
+                    pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with_cached).cast(),
+                };
+                unsafe { device.CreatePipelineState(&cdesc) }
+            } else {
+                unsafe { device.CreatePipelineState(&desc) }
+            }
+        },
     )
 }
 

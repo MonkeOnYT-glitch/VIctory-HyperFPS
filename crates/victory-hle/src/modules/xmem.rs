@@ -844,23 +844,24 @@ fn page_table_mut() -> RwLockWriteGuard<'static, Pages> {
     PAGES.write().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `count` is in and out (pages wanted, pages given); all or nothing here.
-pub extern "system" fn XMemAllocatePhysicalPages(
-    flags: u64,
-    count: *mut usize,
-    pages: *mut usize,
-) -> BOOL {
-    if count.is_null() || pages.is_null() {
-        return 0;
-    }
-    // SAFETY: checked non-null.
-    let n = unsafe { *count };
-    let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
-        return 0;
-    };
-    // A pagefile-backed section of `size` bytes, its pages committed when
-    // first mapped or written (`commit`): the title asks for 6.1
-    // GiB at once, which a busy host often cannot commit (error 1450).
+/// Slab size (in 64 KiB pages) for non-32-bit `XMemAllocatePhysicalPages`
+/// sections (`VICTORY_XMEM_SLAB_MB`, default `64` MiB = 1024 pages; `0` disables).
+/// Splitting giant 6+ GiB reservations into 64 MiB sub-sections allows
+/// `XMemFreePhysicalPages` to drop finished `Section` handles and immediately
+/// return real Windows Commit Charge (`ullAvailPageFile`) back to the OS.
+fn xmem_slab_pages() -> usize {
+    static PAGES: LazyLock<usize> = LazyLock::new(|| {
+        let mb = std::env::var("VICTORY_XMEM_SLAB_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(64);
+        if mb == 0 { 0 } else { (mb * MIB / PAGE).max(1) }
+    });
+    *PAGES
+}
+
+fn make_section(n: usize) -> Option<Arc<Section>> {
+    let size = n.checked_mul(PAGE).filter(|&s| s > 0)?;
     // SAFETY: plain section creation.
     let handle = unsafe {
         CreateFileMappingW(
@@ -879,39 +880,79 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     if handle.is_null() {
         let error = std::io::Error::last_os_error();
         tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
-        // SAFETY: checked non-null.
-        unsafe { count.write(0) };
-        return 0;
+        return None;
     }
-    tracing::debug!(
-        n,
-        flags = format_args!("{flags:#x}"),
-        "XMemAllocatePhysicalPages"
-    );
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
     victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
-    let section = Arc::new(Section {
+    Some(Arc::new(Section {
         handle,
         pages: n,
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
-    });
+    }))
+}
+
+/// `count` is in and out (pages wanted, pages given); all or nothing here.
+pub extern "system" fn XMemAllocatePhysicalPages(
+    flags: u64,
+    count: *mut usize,
+    pages: *mut usize,
+) -> BOOL {
+    if count.is_null() || pages.is_null() {
+        return 0;
+    }
+    // SAFETY: checked non-null.
+    let n = unsafe { *count };
+    if n.checked_mul(PAGE).is_none_or(|s| s == 0) {
+        return 0;
+    }
+    // Preserve `< 4 GiB` 32-bit graphics pools as one contiguous section for
+    // in-place host heaps (`OpenExistingHeapFromAddress1`); slab larger
+    // 64-bit pools into 64 MiB sub-sections so `XMemFreePhysicalPages` can
+    // actually reclaim Windows commit charge.
+    let slab = if !on_wine() && flags & ADDRESS_32BIT == 0 {
+        xmem_slab_pages()
+    } else {
+        0
+    };
+    let mut sections: Vec<(Arc<Section>, usize)> = Vec::new();
+    let mut left = n;
+    while left > 0 {
+        let chunk = if slab > 0 { left.min(slab) } else { left };
+        let Some(section) = make_section(chunk) else {
+            // SAFETY: checked non-null. Earlier slabs drop and close cleanly.
+            unsafe { count.write(0) };
+            return 0;
+        };
+        sections.push((section, chunk));
+        left -= chunk;
+    }
+    tracing::debug!(
+        n,
+        slabs = sections.len(),
+        flags = format_args!("{flags:#x}"),
+        "XMemAllocatePhysicalPages"
+    );
     let mut table = page_table_mut();
     let Some(first) = table.take(n) else {
         drop(table);
         // The title keeps 21 bits of a number (`FRAMES`).
         tracing::warn!(n, "XMemAllocatePhysicalPages: out of page numbers");
-        // SAFETY: checked non-null. The section goes with `section`.
+        // SAFETY: checked non-null. Sections drop cleanly.
         unsafe { count.write(0) };
         return 0;
     };
-    for index in 0..n {
-        let slice = Slice {
-            section: section.clone(),
-            index,
-        };
-        table.pages.insert(first + index * FRAMES, slice);
+    let mut global_idx = 0usize;
+    for (section, chunk) in sections {
+        for index in 0..chunk {
+            let slice = Slice {
+                section: section.clone(),
+                index,
+            };
+            table.pages.insert(first + global_idx * FRAMES, slice);
+            global_idx += 1;
+        }
     }
     // Title memory is touched without our locks: a fault there may wait for
     // a mapping call, which takes them.
@@ -4046,5 +4087,32 @@ mod tests {
         assert_eq!(page_aligned_range(0x1_0f00, 0x200), Some((0x1_0000, 0x2000)));
         // Overflow returns None instead of wrapping.
         assert_eq!(page_aligned_range(usize::MAX - 0x10, 0x100), None);
+    }
+
+    #[test]
+    fn large_physical_allocations_slab_into_independent_reclaimable_sections() {
+        let slab = xmem_slab_pages();
+        if slab == 0 || on_wine() {
+            return;
+        }
+        let total = slab * 2 + 4;
+        let pages = allocate(total);
+        let (s0, s1, s2) = {
+            let t = page_table();
+            (
+                t.pages[&pages[0]].section.handle as usize,
+                t.pages[&pages[slab]].section.handle as usize,
+                t.pages[&pages[slab * 2]].section.handle as usize,
+            )
+        };
+        assert_ne!(s0, s1, "second slab must have its own section handle");
+        assert_ne!(s1, s2, "third slab must have its own section handle");
+        let w0 = Arc::downgrade(&page_table().pages[&pages[0]].section);
+        let w1 = Arc::downgrade(&page_table().pages[&pages[slab]].section);
+        assert_eq!(XMemFreePhysicalPages(slab, pages.as_ptr()), 1);
+        assert!(w0.upgrade().is_none(), "freeing slab 0 must drop its Section immediately to reclaim commit");
+        assert!(w1.upgrade().is_some(), "slab 1 must remain live");
+        assert_eq!(XMemFreePhysicalPages(total - slab, pages[slab..].as_ptr()), 1);
+        assert!(w1.upgrade().is_none(), "freeing remaining slabs drops their Sections");
     }
 }

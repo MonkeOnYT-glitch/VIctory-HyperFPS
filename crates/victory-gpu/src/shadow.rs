@@ -91,8 +91,10 @@ pub(crate) struct Shadow {
     /// The copy's bytes before the submission ran, for the ranges its
     /// shaders write (`pending`), each at its offset in the copy: what the
     /// GPU wrote differs. Room for the whole copy; only those ranges' bytes
-    /// are set (and read).
-    before: Mutex<Option<Vec<u8>>>,
+    /// are set (and read). Backed by [`SnapshotBuf`] (`VirtualAlloc` +
+    /// `MEM_DECOMMIT`) so idle snapshot slabs return 100% of Windows Commit
+    /// Charge (`ullAvailPageFile`) back to the OS.
+    before: Mutex<Option<SnapshotBuf>>,
     /// Held shared while pieces of the copy are landed (`crate::land`), each
     /// its own bytes of it on several threads, and alone while title bytes
     /// go in under shader writes ([`Shadow::merge_under_writes`]) or
@@ -1643,58 +1645,224 @@ mod relay_tests {
     }
 }
 
-/// Snapshot memory kept for reuse (already touched, so no page faults).
-static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+/// Whether snapshot buffers use `VirtualAlloc` + `MEM_DECOMMIT` slabs
+/// (`VICTORY_POOL_DECOMMIT=1`, ON by default; `=0` uses heap `Vec<u8>`).
+fn pool_decommit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_DECOMMIT").is_none_or(|v| v != "0"))
+}
+
+/// Decommittable virtual-memory slab (`VirtualAlloc(MEM_RESERVE)` + on-demand
+/// `MEM_COMMIT` + `VirtualFree(..., MEM_DECOMMIT)` on idle/pressure) or heap
+/// `Vec<u8>` fallback. Keeps VA slots warm for ~10 us re-commit while returning
+/// 100% of idle commit charge to Windows `ullAvailPageFile`.
+enum SnapshotBacking {
+    Slab {
+        ptr: *mut u8,
+        reserved: usize,
+        committed: usize,
+    },
+    Heap(Vec<u8>),
+}
+
+// SAFETY: uniquely owns its `VirtualAlloc` region or `Vec<u8>`.
+unsafe impl Send for SnapshotBacking {}
+
+impl Drop for SnapshotBacking {
+    fn drop(&mut self) {
+        if let SnapshotBacking::Slab { ptr, .. } = *self
+            && !ptr.is_null()
+        {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: owns the `VirtualAlloc` reservation from `SnapshotBuf::alloc`.
+            unsafe { VirtualFree(ptr.cast(), 0, MEM_RELEASE) };
+        }
+    }
+}
+
+struct SnapshotBuf {
+    backing: SnapshotBacking,
+    last_used: std::time::Instant,
+}
+
+impl SnapshotBuf {
+    fn alloc(n: usize) -> Self {
+        let now = std::time::Instant::now();
+        if pool_decommit() && n >= (64 << 10) {
+            use windows_sys::Win32::System::Memory::{
+                MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+            };
+            let reserve = n.next_multiple_of(64 << 10);
+            let commit = n.next_multiple_of(4096).min(reserve);
+            // SAFETY: reserving private virtual address space.
+            let raw = unsafe { VirtualAlloc(std::ptr::null(), reserve, MEM_RESERVE, PAGE_NOACCESS) };
+            if !raw.is_null() {
+                // SAFETY: committing `[0..commit)` inside our reservation.
+                let ok = unsafe { VirtualAlloc(raw, commit, MEM_COMMIT, PAGE_READWRITE) };
+                if !ok.is_null() {
+                    return Self {
+                        backing: SnapshotBacking::Slab {
+                            ptr: raw.cast(),
+                            reserved: reserve,
+                            committed: commit,
+                        },
+                        last_used: now,
+                    };
+                }
+                // SAFETY: release failed reservation.
+                unsafe {
+                    windows_sys::Win32::System::Memory::VirtualFree(
+                        raw,
+                        0,
+                        windows_sys::Win32::System::Memory::MEM_RELEASE,
+                    );
+                }
+            }
+        }
+        Self {
+            backing: SnapshotBacking::Heap(Vec::with_capacity(n)),
+            last_used: now,
+        }
+    }
+
+    #[inline]
+    fn capacity(&self) -> usize {
+        match &self.backing {
+            SnapshotBacking::Slab { reserved, .. } => *reserved,
+            SnapshotBacking::Heap(v) => v.capacity(),
+        }
+    }
+
+    #[inline]
+    fn committed_bytes(&self) -> usize {
+        match &self.backing {
+            SnapshotBacking::Slab { committed, .. } => *committed,
+            SnapshotBacking::Heap(v) => v.capacity(),
+        }
+    }
+
+    #[inline]
+    fn ensure_committed(&mut self, n: usize) -> bool {
+        self.last_used = std::time::Instant::now();
+        match &mut self.backing {
+            SnapshotBacking::Slab { ptr, reserved, committed } => {
+                let need = n.next_multiple_of(4096).min(*reserved);
+                if need <= *committed {
+                    return true;
+                }
+                use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
+                // SAFETY: committing `[committed..need)` inside our reservation.
+                let ok = unsafe {
+                    VirtualAlloc(ptr.add(*committed).cast(), need - *committed, MEM_COMMIT, PAGE_READWRITE)
+                };
+                if !ok.is_null() {
+                    *committed = need;
+                    true
+                } else {
+                    false
+                }
+            }
+            SnapshotBacking::Heap(v) => {
+                if v.capacity() < n {
+                    v.reserve(n - v.len());
+                }
+                true
+            }
+        }
+    }
+
+    /// Returns 100% of backing Windows commit charge (`ullAvailPageFile`) while
+    /// preserving the virtual address reservation for ~10 us re-commit.
+    fn decommit(&mut self) -> usize {
+        match &mut self.backing {
+            SnapshotBacking::Slab { ptr, committed, .. } if *committed > 0 => {
+                use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
+                let freed = *committed;
+                // SAFETY: decommitting our own idle, unreferenced reservation.
+                unsafe { VirtualFree((*ptr).cast(), freed, MEM_DECOMMIT) };
+                *committed = 0;
+                freed
+            }
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    fn as_ptr(&self) -> *const u8 {
+        match &self.backing {
+            SnapshotBacking::Slab { ptr, .. } => ptr.cast_const(),
+            SnapshotBacking::Heap(v) => v.as_ptr(),
+        }
+    }
+
+    #[inline]
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        match &mut self.backing {
+            SnapshotBacking::Slab { ptr, .. } => *ptr,
+            SnapshotBacking::Heap(v) => v.as_mut_ptr(),
+        }
+    }
+}
+
+/// Snapshot memory kept for reuse (already touched, or decommitted VA slots
+/// ready for ~10 us re-commit).
+static POOL: Mutex<Vec<SnapshotBuf>> = Mutex::new(Vec::new());
 
 /// An empty buffer with room for `n` bytes, from the pool if it has one
 /// of about that size: a small copy's snapshot took the 174 MB buffer kept
 /// for the big heap's, which then got another, until eight of them were
 /// reserved (1.4 GB in run 24).
-fn pooled(n: usize) -> Vec<u8> {
+fn pooled(n: usize) -> SnapshotBuf {
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let most = n.saturating_mul(4).max(1 << 20);
+    // Prefer an already-committed fitting slab before re-committing a decommitted one.
     let fit = pool
         .iter()
         .enumerate()
         .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
-        .min_by_key(|(_, v)| v.capacity())
+        .min_by_key(|(_, v)| (v.committed_bytes() < n, v.capacity()))
         .map(|(i, _)| i);
-    let mut v = match fit {
+    let mut buf = match fit {
         Some(i) => pool.swap_remove(i),
-        None => Vec::with_capacity(n),
+        None => {
+            drop(pool);
+            return SnapshotBuf::alloc(n);
+        }
     };
-    v.clear();
-    v
+    drop(pool);
+    if !buf.ensure_committed(n) {
+        return SnapshotBuf::alloc(n);
+    }
+    buf
 }
 
 /// How many snapshot buffers are kept (`VICTORY_SNAPSHOT_POOL`; `8`: as
 /// before).
-///
-/// A frame gives some 330 ranges of copies in the PC's memory to shaders, and
-/// most are of copies of their own; with two or three frames in the air eight
-/// buffers were the eight largest, and every other snapshot was memory fresh
-/// from the kernel and given back to it: 11 % of the submitting thread in the
-/// opening (profile cpu-1: `NtAllocateVirtualMemory` under
-/// [`Shadow::writing`]), and the page faults of filling it.
 fn snapshots_kept() -> usize {
     static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| std::env::var("VICTORY_SNAPSHOT_POOL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024))
 }
 
-/// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
-/// the largest, and of those the largest one and the next ones up to `kept_bytes`
-/// bytes in all (capped tighter on `<= 32 GiB` hosts to avoid paging).
-fn give_back(v: Vec<u8>) {
+/// Returns a snapshot buffer to the pool: keeps warm slabs up to `kept_bytes`
+/// committed, immediately `MEM_DECOMMIT`ing excess or pressured slabs to
+/// reclaim real Windows commit charge.
+fn give_back(mut v: SnapshotBuf) {
+    v.last_used = std::time::Instant::now();
+    let pressured = crate::residency::pressured();
+    if pressured {
+        v.decommit();
+    }
     let kept_bytes: usize = if crate::residency::limited_host_ram() { 128 << 20 } else { 512 << 20 };
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-    let (mut kept, mut total) = (0, 0usize);
-    for v in pool.iter().take(snapshots_kept()) {
-        total = total.saturating_add(v.capacity());
-        if kept > 0 && total > kept_bytes {
-            break;
+    let (mut kept, mut total_committed) = (0, 0usize);
+    for buf in pool.iter_mut().take(snapshots_kept()) {
+        let c = buf.committed_bytes();
+        if kept > 0 && total_committed.saturating_add(c) > kept_bytes {
+            buf.decommit();
         }
+        total_committed = total_committed.saturating_add(buf.committed_bytes());
         kept += 1;
     }
     // (Given back to the kernel without the lock: milliseconds.)
@@ -1703,24 +1871,42 @@ fn give_back(v: Vec<u8>) {
     drop(gone);
 }
 
-/// Trims unused snapshot buffers under host memory pressure, dropping outside the lock.
-fn trim_snapshot_pool() {
-    const PRESSURE_KEPT: usize = 32 << 20;
+/// Decommits idle (`> 2s`) snapshot slabs back to Windows `ullAvailPageFile`
+/// on every sweep, and aggressively trims under host commit pressure.
+fn trim_snapshot_pool(pressured: bool) {
+    const IDLE_DECOMMIT: std::time::Duration = std::time::Duration::from_secs(2);
+    const PRESSURE_KEPT: usize = 16 << 20;
+    let now = std::time::Instant::now();
     let gone = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         if pool.is_empty() {
             return;
         }
-        pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-        let (mut kept, mut total) = (0, 0usize);
-        for v in pool.iter() {
-            total = total.saturating_add(v.capacity());
-            if total > PRESSURE_KEPT {
-                break;
+        let mut total_committed = 0usize;
+        for buf in pool.iter_mut() {
+            if pressured || now.saturating_duration_since(buf.last_used) >= IDLE_DECOMMIT {
+                if total_committed >= PRESSURE_KEPT || !pressured {
+                    buf.decommit();
+                }
             }
-            kept += 1;
+            total_committed = total_committed.saturating_add(buf.committed_bytes());
         }
-        pool.split_off(kept)
+        if pressured {
+            // Also drop excess Heap-backed buffers under pressure.
+            pool.sort_by_key(|v| std::cmp::Reverse(v.committed_bytes()));
+            let mut keep = 0usize;
+            let mut sum = 0usize;
+            for buf in pool.iter() {
+                sum = sum.saturating_add(buf.committed_bytes());
+                if sum > PRESSURE_KEPT && matches!(buf.backing, SnapshotBacking::Heap(_)) {
+                    break;
+                }
+                keep += 1;
+            }
+            pool.split_off(keep)
+        } else {
+            Vec::new()
+        }
     };
     drop(gone);
 }
@@ -4167,8 +4353,8 @@ pub(crate) fn let_go_idle() {
     let tight_commit = pressured
         || crate::residency::headroom().is_some_and(|h| h < 6 << 30);
     trim_exact_pool(pressured);
+    trim_snapshot_pool(tight_commit);
     if tight_commit {
-        trim_snapshot_pool();
         crate::collect_heap(false);
     }
     let gone: Vec<Arc<Shadow>> = {
@@ -6369,7 +6555,7 @@ impl Shadow {
         crate::land::spent(crate::land::stat::LOCK, waiting);
         // The snapshot's memory stays where it is until the range is done
         // with (`copy_back_done`), which comes after this.
-        let Some(held) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(Vec::as_mut_ptr) else {
+        let Some(held) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(SnapshotBuf::as_mut_ptr) else {
             return 0;
         };
         // SAFETY: inside the copy's mapping (checked above), which only the
@@ -8512,5 +8698,36 @@ mod arena_card_tests {
         assert_eq!(arenas.load(Ordering::Relaxed), 3 << 30);
         assert!(take_under(&arenas, 1 << 30, 4 << 30), "exactly the most fits");
         assert!(!take_under(&windows, 1, 1 << 30));
+    }
+
+    #[test]
+    fn decommittable_snapshot_slab_reclaims_windows_commit_charge() {
+        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let commit_now = || -> usize {
+            let mut info: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+            let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut info, size_of_val(&info) as u32) };
+            assert_ne!(ok, 0);
+            info.PagefileUsage
+        };
+        const SIZE: usize = 32 << 20;
+        let mut buf = super::SnapshotBuf::alloc(SIZE);
+        assert_eq!(buf.committed_bytes(), SIZE);
+        // Touch every page so Windows charges all 32 MiB.
+        unsafe { std::ptr::write_bytes(buf.as_mut_ptr(), 0x5A, SIZE) };
+        assert_eq!(unsafe { *buf.as_ptr() }, 0x5A);
+        let before = commit_now();
+        let freed = buf.decommit();
+        assert_eq!(freed, SIZE);
+        assert_eq!(buf.committed_bytes(), 0);
+        let after = commit_now();
+        assert!(
+            before.saturating_sub(after) >= SIZE * 85 / 100,
+            "decommit must return real Windows commit charge (before={before}, after={after})"
+        );
+        // Re-commit must succeed cleanly and return fresh zeroed pages.
+        assert!(buf.ensure_committed(SIZE));
+        assert_eq!(buf.committed_bytes(), SIZE);
+        assert_eq!(unsafe { *buf.as_ptr() }, 0);
     }
 }
