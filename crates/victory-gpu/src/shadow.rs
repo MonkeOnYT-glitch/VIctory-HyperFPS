@@ -668,8 +668,8 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
         return None;
     }
-    // Trap T4a guard: never allow UAVs on ReBAR GPU_UPLOAD heaps.
-    let made = host.mapped_card_buffer(size, false);
+    // Trap T4a guard: `mapped_card_buffer` never allows UAVs on ReBAR GPU_UPLOAD heaps.
+    let made = host.mapped_card_buffer(size);
     if made.is_none() {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
     }
@@ -3405,8 +3405,8 @@ fn wc_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         return None;
     }
-    // Trap T4a guard: never allow UAVs on ReBAR GPU_UPLOAD heaps.
-    let made = host.mapped_card_buffer(size, false);
+    // Trap T4a guard: `mapped_card_buffer` never allows UAVs on ReBAR GPU_UPLOAD heaps.
+    let made = host.mapped_card_buffer(size);
     if made.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
     }

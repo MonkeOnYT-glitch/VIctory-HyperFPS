@@ -246,6 +246,50 @@ impl Made {
     }
 }
 
+/// Number of cache-line-padded per-worker dynamic descriptor slabs leased on
+/// demand inside `HostHeap::dynamic` once more than one thread allocates from
+/// the heap (eliminating global `next` mutex contention across `VICTORY_THIN`
+/// workers while staying strictly inside the existing `dynamic` slice).
+const DYNAMIC_SHARDS: usize = 8;
+/// Slots per leased worker slab (`8 * 4096 = 32,768` max out of `262,144`
+/// dynamic slots on NVIDIA — 12.5%, leaving 229,376 slots in the global ring).
+/// Each slab's bitset is 512 bytes (8 L1 cache lines).
+const DYNAMIC_SHARD_SLOTS: u32 = 4096;
+/// Maximum contiguous table size served out of a worker slab (larger tables go
+/// directly to the global ring).
+const DYNAMIC_SHARD_MAX_RUN: u32 = 64;
+
+fn worker_dynamic_id() -> u64 {
+    static NEXT_WORKER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    thread_local! {
+        static ID: u64 = NEXT_WORKER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    ID.try_with(|&id| id).unwrap_or(1)
+}
+
+struct DynamicSlabState {
+    base: u32,
+    cursor: u32,
+    free: u32,
+    too_long: u32,
+    bits: DynamicBits,
+}
+
+impl DynamicSlabState {
+    fn unleased() -> Self {
+        Self {
+            base: u32::MAX,
+            cursor: 0,
+            free: 0,
+            too_long: u32::MAX,
+            bits: DynamicBits::new(0),
+        }
+    }
+}
+
+#[repr(align(64))]
+struct DynamicSlab(parking_lot::Mutex<DynamicSlabState>);
+
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub(crate) struct HostHeap {
@@ -301,11 +345,21 @@ pub(crate) struct HostHeap {
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: parking_lot::Mutex<(u32, DynamicBits)>,
-    /// How many dynamic slots are free (changed under `next`'s lock): with
-    /// fewer than a table needs, the search is not made. Once the world
-    /// had taken them all, every later table of the frame searched every
-    /// slot before it was refused.
+    /// Free slots remaining specifically in the global `next` ring (excludes
+    /// slots leased into `shards`).
+    global_free: std::sync::atomic::AtomicU32,
+    /// Total free dynamic slots across both `next` and all leased `shards`.
     free: std::sync::atomic::AtomicU32,
+    /// First worker ID that called `dynamic()` on this heap (`0` = none yet).
+    /// Once a second distinct thread calls `dynamic()`, `dynamic_sharded` flips
+    /// to `true` so workers lease private 4096-slot L1-resident slabs.
+    first_dynamic_thread: std::sync::atomic::AtomicU64,
+    dynamic_sharded: std::sync::atomic::AtomicBool,
+    /// Monotonic (`u32::MAX -> base`) published slab bases for lock-free owner
+    /// lookup in `release()`.
+    slab_bases: [std::sync::atomic::AtomicU32; DYNAMIC_SHARDS],
+    /// Cache-line-padded per-worker dynamic descriptor slabs.
+    shards: Box<[DynamicSlab; DYNAMIC_SHARDS]>,
     /// The shortest table that found no run of free slots since slots were
     /// last given back (changed under `next`'s lock; `u32::MAX`: none).
     /// Until something is given back the free runs only shrink, so a table
@@ -2325,7 +2379,7 @@ pub(crate) fn slot_story(slot: u32) -> String {
         let mut text = if index < host.count {
             format!("title slot {index}, made from {}", host.describe_slot(index).unwrap_or_default())
         } else {
-            let taken = host.next.lock().1.get((index - host.count) as usize);
+            let taken = host.dynamic_slot_taken((index - host.count) as usize);
             format!("dynamic slot {} (taken {taken:?})", index - host.count)
         };
         if twin {
@@ -2693,7 +2747,18 @@ impl HostHeap {
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| parking_lot::Mutex::new(None)).collect(),
             next: parking_lot::Mutex::new((0, DynamicBits::new(extra as usize))),
+            global_free: std::sync::atomic::AtomicU32::new(extra),
             free: std::sync::atomic::AtomicU32::new(extra),
+            first_dynamic_thread: std::sync::atomic::AtomicU64::new(0),
+            dynamic_sharded: std::sync::atomic::AtomicBool::new(false),
+            slab_bases: [const { std::sync::atomic::AtomicU32::new(u32::MAX) }; DYNAMIC_SHARDS],
+            shards: (0..DYNAMIC_SHARDS)
+                .map(|_| DynamicSlab(parking_lot::Mutex::new(DynamicSlabState::unleased())))
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+                .try_into()
+                .ok()
+                .expect("shards length matches DYNAMIC_SHARDS"),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             buffers: Slots::new(count as usize),
@@ -2861,9 +2926,81 @@ impl HostHeap {
         self.marks.get(index).map(|write| write != 0)
     }
 
+    #[cfg(feature = "diagnostics")]
+    fn dynamic_slot_taken(&self, at: usize) -> Option<bool> {
+        let at_u32 = u32::try_from(at).ok()?;
+        for (s, base_atom) in self.slab_bases.iter().enumerate() {
+            let base = base_atom.load(std::sync::atomic::Ordering::Acquire);
+            if base != u32::MAX && at_u32 >= base && at_u32 < base + DYNAMIC_SHARD_SLOTS {
+                return self.shards[s].0.lock().bits.get((at_u32 - base) as usize);
+            }
+        }
+        self.next.lock().1.get(at)
+    }
+
+    /// Attempts to allocate `n` slots (`n <= DYNAMIC_SHARD_MAX_RUN`) from this
+    /// worker thread's cache-line-padded 4096-slot slab, leasing the slab once
+    /// from `self.next` on first multi-threaded use.
+    fn try_dynamic_shard(&self, n: u32, shard: usize) -> Option<u32> {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        let mut slab = self.shards[shard].0.lock();
+        if slab.base == u32::MAX {
+            // Only lease when the global ring has ample headroom so large
+            // tables never starve.
+            if self.dynamic < DYNAMIC_SHARD_SLOTS * 4
+                || self.global_free.load(Relaxed) < DYNAMIC_SHARD_SLOTS * 2
+            {
+                return None;
+            }
+            let leased = {
+                let mut guard = self.next.lock();
+                if self.global_free.load(Relaxed) < DYNAMIC_SHARD_SLOTS * 2 {
+                    None
+                } else {
+                    let (next, taken) = &mut *guard;
+                    let end = self.dynamic as usize;
+                    let found = taken.find_run(*next as usize, DYNAMIC_SHARD_SLOTS as usize);
+                    if let Some(base) = found {
+                        taken.set_taken(base, DYNAMIC_SHARD_SLOTS as usize);
+                        self.global_free.fetch_sub(DYNAMIC_SHARD_SLOTS, Relaxed);
+                        *next = ((base + DYNAMIC_SHARD_SLOTS as usize) % end) as u32;
+                        Some(base as u32)
+                    } else {
+                        None
+                    }
+                }
+            };
+            let base = leased?;
+            slab.base = base;
+            slab.cursor = 0;
+            slab.free = DYNAMIC_SHARD_SLOTS;
+            slab.too_long = u32::MAX;
+            slab.bits = DynamicBits::new(DYNAMIC_SHARD_SLOTS as usize);
+            // Publish monotonically before returning any slot inside `[base, base + 4096)`.
+            self.slab_bases[shard].store(base, Release);
+        }
+        if slab.free < n || n >= slab.too_long {
+            return None;
+        }
+        let n_usize = n as usize;
+        if let Some(local) = slab.bits.find_run(slab.cursor as usize, n_usize) {
+            slab.bits.set_taken(local, n_usize);
+            slab.free -= n;
+            slab.cursor = ((local + n_usize) % DYNAMIC_SHARD_SLOTS as usize) as u32;
+            self.free.fetch_sub(n, Relaxed);
+            // Keep `Acquire` in scope for symmetry; `slab.base` is protected by `slab` lock.
+            let _ = self.slab_bases[shard].load(Acquire);
+            Some(self.count + slab.base + local as u32)
+        } else {
+            slab.too_long = slab.too_long.min(n);
+            None
+        }
+    }
+
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
         if self.sampler || n == 0 || n > self.dynamic {
             return None;
         }
@@ -2871,17 +3008,53 @@ impl HostHeap {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
+
+        // Activate per-worker slabs automatically as soon as a second thread
+        // allocates from this heap (zero overhead for single-threaded heaps).
+        let tid = worker_dynamic_id();
+        let sharded = if self.dynamic_sharded.load(Acquire) {
+            true
+        } else {
+            let first = self.first_dynamic_thread.load(Relaxed);
+            if first == 0 {
+                match self
+                    .first_dynamic_thread
+                    .compare_exchange(0, tid, Relaxed, Relaxed)
+                {
+                    Ok(_) => false,
+                    Err(other) if other != tid => {
+                        self.dynamic_sharded.store(true, Release);
+                        true
+                    }
+                    Err(_) => false,
+                }
+            } else if first != tid {
+                self.dynamic_sharded.store(true, Release);
+                true
+            } else {
+                false
+            }
+        };
+
+        if sharded && n <= DYNAMIC_SHARD_MAX_RUN {
+            let shard = ((tid.saturating_sub(1)) as usize) % DYNAMIC_SHARDS;
+            if let Some(slot) = self.try_dynamic_shard(n, shard) {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
+                return Some(slot);
+            }
+        }
+
         let mut guard = self.next.lock();
         let (next, taken) = &mut *guard;
-        let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
-            && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
+        let enough = self.global_free.load(Relaxed) >= n && n < self.too_long.load(Relaxed);
         let n = n as usize;
         let cursor = *next as usize;
         let end = self.dynamic as usize;
         let found = if enough { taken.find_run(cursor, n) } else { None };
         let Some(first) = found else {
             if enough {
-                self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
+                self.too_long.fetch_min(n as u32, Relaxed);
             }
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
@@ -2896,7 +3069,8 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
         taken.set_taken(first, n);
-        self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
+        self.global_free.fetch_sub(n as u32, Relaxed);
+        self.free.fetch_sub(n as u32, Relaxed);
         *next = ((first + n) % end) as u32;
         Some(self.count + first as u32)
     }
@@ -4238,19 +4412,44 @@ impl HostHeap {
     ///
     /// [`dynamic`]: HostHeap::dynamic
     pub(crate) fn release(&self, id: u64, first: u32, n: u32, retire_resources: bool) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
         if id != self.id {
             return;
         }
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
+        if at >= self.dynamic {
+            return;
+        }
+        let base = first as usize;
         let mut retired = Vec::new();
-        {
-            let mut guard = self.next.lock();
-            if at >= self.dynamic {
-                return;
+        // Check lock-free monotonically-published shard bases (32 bytes = half
+        // an L1 cache line) so shard releases never touch the global `next` lock.
+        let mut owner_shard = None;
+        for (s, base_atom) in self.slab_bases.iter().enumerate() {
+            let b = base_atom.load(Acquire);
+            if b != u32::MAX && at >= b && at < b + DYNAMIC_SHARD_SLOTS {
+                owner_shard = Some((s, b));
+                break;
             }
-            let base = first as usize;
+        }
+        if let Some((s, b)) = owner_shard {
+            let mut slab = self.shards[s].0.lock();
+            let local = (at - b) as usize;
+            let given = slab.bits.clear_taken_with(local, n as usize, |offset| {
+                if retire_resources
+                    && let Some(kept) = self.kept.get(base + offset)
+                    && let Some(resource) = kept.lock().take()
+                {
+                    retired.push(resource);
+                }
+            });
+            slab.free += given;
+            slab.too_long = u32::MAX;
+            self.free.fetch_add(given, Relaxed);
+        } else {
+            let mut guard = self.next.lock();
             let given = guard.1.clear_taken_with(at as usize, n as usize, |offset| {
                 // Take the owner before another allocation can publish a new one in this slot.
                 if retire_resources
@@ -4260,8 +4459,9 @@ impl HostHeap {
                     retired.push(resource);
                 }
             });
-            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+            self.global_free.fetch_add(given, Relaxed);
+            self.free.fetch_add(given, Relaxed);
+            self.too_long.store(u32::MAX, Relaxed);
         }
         // Use the normal submission retirement path with the slot locks
         // and allocator lock released.
@@ -8305,6 +8505,70 @@ mod tests {
         let last = first + heap.dynamic - 1;
         heap.release(heap.id(), last, 1, true);
         assert_eq!(heap.dynamic(2), None);
+    }
+
+    #[test]
+    fn dynamic_slabs_eliminate_overlap_under_eight_concurrent_workers() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        let Some(heap) = HostHeap::new(false, 4) else {
+            eprintln!("no host descriptor heap; skipped");
+            return;
+        };
+        let heap = std::sync::Arc::new(heap);
+        let total = heap.dynamic as usize;
+        let live: std::sync::Arc<Vec<AtomicU8>> =
+            std::sync::Arc::new((0..total).map(|_| AtomicU8::new(0)).collect());
+        let initial_free = heap.free.load(Ordering::Relaxed);
+
+        std::thread::scope(|scope| {
+            for t in 0..8usize {
+                let heap = heap.clone();
+                let live = live.clone();
+                scope.spawn(move || {
+                    let mut held: Vec<(u32, u32)> = Vec::with_capacity(64);
+                    for i in 0..3_000usize {
+                        let n = ((i + t) % 16 + 1) as u32;
+                        let first = heap.dynamic(n).expect("dynamic slot under 8 workers");
+                        let base = (first - heap.count) as usize;
+                        for k in 0..n as usize {
+                            let prev = live[base + k].swap(1, Ordering::AcqRel);
+                            assert_eq!(prev, 0, "double-allocated dynamic slot {}", base + k);
+                        }
+                        held.push((first, n));
+                        if held.len() >= 48 {
+                            let (f, len) = held.remove(0);
+                            let b = (f - heap.count) as usize;
+                            for k in 0..len as usize {
+                                let prev = live[b + k].swap(0, Ordering::AcqRel);
+                                assert_eq!(prev, 1, "slot {} was cleared by another thread", b + k);
+                            }
+                            heap.release(heap.id(), f, len, false);
+                        }
+                    }
+                    for (f, len) in held {
+                        let b = (f - heap.count) as usize;
+                        for k in 0..len as usize {
+                            let prev = live[b + k].swap(0, Ordering::AcqRel);
+                            assert_eq!(prev, 1);
+                        }
+                        heap.release(heap.id(), f, len, false);
+                    }
+                });
+            }
+        });
+
+        let leased = heap
+            .slab_bases
+            .iter()
+            .filter(|b| b.load(Ordering::Acquire) != u32::MAX)
+            .count();
+        assert!(leased >= 2, "expected multiple per-worker slabs leased, got {leased}");
+        assert_eq!(
+            heap.free.load(Ordering::Relaxed),
+            initial_free,
+            "every dynamic slot must be accounted for after all releases"
+        );
+        assert!(live.iter().all(|s| s.load(Ordering::Acquire) == 0));
     }
 
     #[test]

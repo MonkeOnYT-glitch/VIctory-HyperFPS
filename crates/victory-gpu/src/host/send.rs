@@ -187,7 +187,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame.
     let size = size.max(8 << 20).next_power_of_two();
-    let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
+    let mapped = if on_card() { host.mapped_card_buffer(size) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
         None => {
@@ -340,6 +340,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             }
         }
     };
+    let use_nt = !writeback();
     let parallelize_copies = !moves.is_empty() && (!work.is_empty() || total_run_bytes >= PARALLEL_COPY_MIN_BYTES);
     if parallelize_copies {
         let (copy_pieces, copy_tasks) = pack_copy_tasks(&moves);
@@ -353,7 +354,13 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
                 for &(from, to, len) in &copy_pieces[lo..hi] {
                     // SAFETY: disjoint non-overlapping destination slices in
                     // `memory.data` and read-only CPU-side source mappings.
-                    unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, len) };
+                    unsafe {
+                        if use_nt {
+                            crate::host::nt_copy_wc(from as *const u8, to as *mut u8, len);
+                        } else {
+                            std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, len);
+                        }
+                    }
                 }
             }
         };
@@ -372,7 +379,13 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         }
         for &(from, to, len) in &moves {
             // SAFETY: inside the CPU-side mapping and `memory.data`.
-            unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, len) };
+            unsafe {
+                if use_nt {
+                    crate::host::nt_copy_wc(from as *const u8, to as *mut u8, len);
+                } else {
+                    std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, len);
+                }
+            }
         }
     }
     STATS[0].fetch_add(total_run_bytes, Ordering::Relaxed);

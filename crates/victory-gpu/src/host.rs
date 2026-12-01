@@ -1891,6 +1891,10 @@ pub(crate) struct HostList {
     /// one, which keeps the most memory its list ever recorded into it, goes.
     allocator: Mutex<(ID3D12CommandAllocator, u64)>,
     pub(crate) list: ID3D12GraphicsCommandList,
+    /// Cached `ID3D12GraphicsCommandList7` handle for D3D12 Enhanced Barriers
+    /// (`VICTORY_ENHANCED_BARRIERS=1`, default) so barrier calls never
+    /// `QueryInterface` on the hot recording path.
+    list7: Option<ID3D12GraphicsCommandList7>,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -2780,12 +2784,137 @@ impl Drop for Counted {
 }
 
 /// A chunk of scratch/upload memory for lists: the buffer, its mapping, its
-/// cached GPU virtual address, and whether it uses CPU write-back (`L0`) memory.
+/// cached GPU virtual address, whether it uses CPU write-back (`L0`) memory,
+/// and (when non-zero) its ReBAR `D3D12_HEAP_TYPE_GPU_UPLOAD` byte size.
 struct Chunk {
     buffer: ID3D12Resource,
     data: usize,
     gpu: u64,
     wb: bool,
+    bar_size: u64,
+}
+
+impl Drop for Chunk {
+    fn drop(&mut self) {
+        if self.bar_size != 0 {
+            BAR_SCRATCH_BYTES.fetch_sub(self.bar_size, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Live bytes of ReBAR `D3D12_HEAP_TYPE_GPU_UPLOAD` write-only scratch chunks.
+static BAR_SCRATCH_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Maximum bytes of ReBAR `GPU_UPLOAD` scratch chunks (`VICTORY_SCRATCH_BAR_MB`,
+/// default `64` MiB so 8 GiB VRAM cards keep generous headroom for textures and
+/// shadows while holding all hot per-frame CBV/VBV/indirect scratch in VRAM).
+fn scratch_bar_cap() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_SCRATCH_BAR_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(64)
+            << 20
+    })
+}
+
+/// Whether write-only pooled [`HostList`] scratch chunks (`<= SCRATCH_CHUNK`)
+/// prefer ReBAR `D3D12_HEAP_TYPE_GPU_UPLOAD` (`D3D12_RESOURCE_FLAG_NONE`) when
+/// supported and local VRAM usage is under 80% (`VICTORY_SCRATCH_BAR=1` by
+/// default; `=0` disables and keeps scratch on system `UPLOAD` heaps).
+fn scratch_bar() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_BAR").is_none_or(|v| v != "0"))
+}
+
+/// Streaming copy into write-combined (`UPLOAD` / ReBAR `GPU_UPLOAD`) memory
+/// using AVX2 non-temporal stores (`_mm256_stream_si256` + `_mm_sfence`) for
+/// copies `>= 256` bytes so large uploads never pollute L1/L2 caches or stall
+/// write-combining buffers.
+///
+/// # Safety
+/// `src` must be valid for reads of `len` bytes, `dst` must be valid for writes
+/// of `len` bytes, and `[src, src + len)` must not overlap `[dst, dst + len)`.
+#[inline]
+pub(crate) unsafe fn nt_copy_wc(src: *const u8, dst: *mut u8, len: usize) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if len >= 256 && avx2_available() {
+            // SAFETY: caller guarantees valid non-overlapping `src`/`dst`, and
+            // `avx2_available()` checked CPUID AVX2 support.
+            unsafe { nt_copy_wc_avx2(src, dst, len) };
+            return;
+        }
+    }
+    // SAFETY: caller's preconditions.
+    unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline]
+fn avx2_available() -> bool {
+    static AVX2: OnceLock<bool> = OnceLock::new();
+    *AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn nt_copy_wc_avx2(mut src: *const u8, mut dst: *mut u8, mut len: usize) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    // Align `dst` up to a 32-byte boundary for `_mm256_stream_si256`.
+    let misalign = (dst as usize) & 31;
+    if misalign != 0 {
+        let head = (32 - misalign).min(len);
+        // SAFETY: `head <= len`, valid non-overlapping pointers.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, head) };
+        // SAFETY: advances within `[src, src + len)` / `[dst, dst + len)`.
+        unsafe {
+            src = src.add(head);
+            dst = dst.add(head);
+        }
+        len -= head;
+    }
+
+    while len >= 128 {
+        // SAFETY: `dst` is 32-byte aligned and at least 128 bytes remain.
+        unsafe {
+            let v0 = _mm256_loadu_si256(src.cast::<__m256i>());
+            let v1 = _mm256_loadu_si256(src.add(32).cast::<__m256i>());
+            let v2 = _mm256_loadu_si256(src.add(64).cast::<__m256i>());
+            let v3 = _mm256_loadu_si256(src.add(96).cast::<__m256i>());
+            _mm256_stream_si256(dst.cast::<__m256i>(), v0);
+            _mm256_stream_si256(dst.add(32).cast::<__m256i>(), v1);
+            _mm256_stream_si256(dst.add(64).cast::<__m256i>(), v2);
+            _mm256_stream_si256(dst.add(96).cast::<__m256i>(), v3);
+            src = src.add(128);
+            dst = dst.add(128);
+        }
+        len -= 128;
+    }
+
+    while len >= 32 {
+        // SAFETY: `dst` is 32-byte aligned and at least 32 bytes remain.
+        unsafe {
+            let v = _mm256_loadu_si256(src.cast::<__m256i>());
+            _mm256_stream_si256(dst.cast::<__m256i>(), v);
+            src = src.add(32);
+            dst = dst.add(32);
+        }
+        len -= 32;
+    }
+
+    if len > 0 {
+        // SAFETY: trailing `len < 32` bytes remain.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+    }
+    // Flush write-combining buffers so subsequent GPU command-list submission
+    // sees every non-temporal store in order.
+    _mm_sfence();
 }
 
 // SAFETY: a D3D12 resource (free-threaded) and its persistent mapping,
@@ -2909,16 +3038,64 @@ fn scratch_wb() -> bool {
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 /// `wb` requests CPU write-back (`L0`) memory for hot pooled scratch chunks;
-/// streaming callers (`plane_upload`) pass `false` so they stay write-combined
-/// and never swap with write-back scratch chunks.
-fn take_chunk(host: &Host, size: u64, wb: bool) -> Option<Chunk> {
+/// `allow_bar` allows ReBAR `D3D12_HEAP_TYPE_GPU_UPLOAD` (`D3D12_RESOURCE_FLAG_NONE`)
+/// for write-only per-draw scratch when local VRAM has >= 20% headroom.
+fn take_chunk(host: &Host, size: u64, wb: bool, allow_bar: bool) -> Option<Chunk> {
+    let want_bar = allow_bar
+        && !wb
+        && scratch_bar()
+        && scratch_bar_cap() > 0
+        && host.mapped_card_memory()
+        && !crate::residency::pressured();
     if scratch_pool()
-        && let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take_if(size, |c| c.wb == wb)
+        && let Some(chunk) = SPARE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_if(size, |c| c.wb == wb && (c.bar_size != 0) == want_bar)
     {
         ALIVE[3].fetch_sub(1, Ordering::Relaxed);
         ALIVE[4].fetch_sub(size, Ordering::Relaxed);
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
+    }
+    if want_bar {
+        let cap = scratch_bar_cap();
+        let vram_ok = host
+            .video_memory()
+            .is_none_or(|[budget, used, _, _]| budget == 0 || used.saturating_add(size).saturating_mul(5) <= budget.saturating_mul(4));
+        if vram_ok {
+            let prev = BAR_SCRATCH_BYTES.fetch_add(size, Ordering::Relaxed);
+            if prev.saturating_add(size) <= cap {
+                if let Some((buffer, data)) = host.mapped_card_buffer(size) {
+                    name(&buffer, || "list scratch (ReBAR GPU_UPLOAD)".into());
+                    // SAFETY: a live buffer.
+                    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                    ALIVE[1].fetch_add(1, Ordering::Relaxed);
+                    ALIVE[2].fetch_add(size, Ordering::Relaxed);
+                    return Some(Chunk {
+                        buffer,
+                        data: data as usize,
+                        gpu,
+                        wb: false,
+                        bar_size: size,
+                    });
+                }
+            }
+            BAR_SCRATCH_BYTES.fetch_sub(size, Ordering::Relaxed);
+        }
+        // ReBAR cap or VRAM 80% threshold hit: reuse any idle sysmem upload chunk
+        // before allocating a fresh sysmem buffer.
+        if scratch_pool()
+            && let Some(chunk) = SPARE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take_if(size, |c| c.wb == wb && c.bar_size == 0)
+        {
+            ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[4].fetch_sub(size, Ordering::Relaxed);
+            ALIVE[5].fetch_add(1, Ordering::Relaxed);
+            return Some(chunk);
+        }
     }
     let (buffer, data, actual_wb) = host.upload_buffer_maybe_wb(size, wb)?;
     name(&buffer, || "list scratch".into());
@@ -2931,6 +3108,7 @@ fn take_chunk(host: &Host, size: u64, wb: bool) -> Option<Chunk> {
         data: data as usize,
         gpu,
         wb: actual_wb,
+        bar_size: 0,
     })
 }
 
@@ -3080,8 +3258,20 @@ fn trim_spare_chunks() {
             spare.low = 0;
             std::mem::take(&mut spare.kept)
         } else {
-            // The chunks given last are kept.
+            // Drop any idle ReBAR chunks first so local VRAM returns to textures
+            // and shadows immediately under memory pressure, then trim sysmem
+            // chunks down to `SPARE_MOST`.
             let mut freed = Vec::new();
+            let mut i = 0;
+            while i < spare.kept.len() {
+                if spare.kept[i].0.bar_size != 0 {
+                    let (chunk, size) = spare.kept.remove(i);
+                    spare.bytes -= size;
+                    freed.push((chunk, size));
+                } else {
+                    i += 1;
+                }
+            }
             while spare.bytes > SPARE_MOST && !spare.kept.is_empty() {
                 let (chunk, size) = spare.kept.remove(0);
                 spare.bytes -= size;
@@ -5589,9 +5779,14 @@ impl Host {
                     ),
                 );
             }
+            let list7 = self
+                .enhanced_barriers()
+                .then(|| list.cast::<ID3D12GraphicsCommandList7>().ok())
+                .flatten();
             Ok(HostList {
                 allocator: Mutex::new((allocator, now_ms())),
                 list,
+                list7,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
@@ -6125,16 +6320,10 @@ impl Host {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
-                    // What the submission's shaders wrote, first.
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(None),
-                            }),
-                        },
-                    }]);
+                    // What the submission's shaders wrote, first: scoped per-buffer
+                    // Enhanced Barriers when supported (`VICTORY_ENHANCED_BARRIERS=1`),
+                    // falling back to a legacy NULL UAV barrier otherwise.
+                    self.emit_card_compare_barriers(list, &plan.ranges);
                     let differs_gpu = work.differs.0.GetGPUVirtualAddress();
                     if card_batch() {
                         // Group compared ranges by `(buf_gpu, before_gpu, skew, size, mode)`
@@ -9242,7 +9431,7 @@ impl HostList {
                     {
                         // SAFETY: a live buffer.
                         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-                        Chunk { buffer, data: data as usize, gpu, wb: false }
+                        Chunk { buffer, data: data as usize, gpu, wb: false, bar_size: 0 }
                     }
                 }
             };
@@ -9305,7 +9494,7 @@ impl HostList {
             } else {
                 SCRATCH_CHUNK
             };
-            let chunk = take_chunk(host, size, scratch_wb())?;
+            let chunk = take_chunk(host, size, scratch_wb(), true)?;
             s.chunks.push((chunk, size));
             s.used = 0;
         }
@@ -9657,6 +9846,56 @@ impl HostList {
             .collect()
     }
 
+    /// Emits a scoped UAV synchronization barrier on this command list.
+    ///
+    /// When D3D12 Enhanced Barriers are supported (`VICTORY_ENHANCED_BARRIERS=1`,
+    /// default), emits a `D3D12_GLOBAL_BARRIER` that orders shader/clear UAV
+    /// writes before subsequent shader, vertex/index input, indirect-argument,
+    /// and copy-source reads without stalling unrelated render-target, depth,
+    /// or resolve pipelines. Falls back to a legacy NULL `UAV` barrier otherwise.
+    pub(crate) fn emit_uav_barrier(&self) {
+        if let Some(list7) = &self.list7 {
+            let global = D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL_SHADING
+                    | D3D12_BARRIER_SYNC_INDEX_INPUT
+                    | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT
+                    | D3D12_BARRIER_SYNC_COPY,
+                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                    | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                    | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER
+                    | D3D12_BARRIER_ACCESS_VERTEX_BUFFER
+                    | D3D12_BARRIER_ACCESS_INDEX_BUFFER
+                    | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT
+                    | D3D12_BARRIER_ACCESS_COPY_SOURCE,
+            };
+            let group = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pGlobalBarriers: &raw const global,
+                },
+            };
+            // SAFETY: open command list (`ID3D12GraphicsCommandList7`) with valid
+            // stack-pinned `D3D12_GLOBAL_BARRIER`.
+            unsafe { list7.Barrier(&[group]) };
+            return;
+        }
+        // SAFETY: open command list; legacy NULL UAV barrier orders all UAV writes.
+        unsafe {
+            self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(None),
+                    }),
+                },
+            }]);
+        }
+    }
+
     /// A copy source owned exclusively by this list until reset after its
     /// last execution. A different list can prepare its movie plane concurrently.
     pub(crate) fn plane_upload(
@@ -9665,7 +9904,7 @@ impl HostList {
         read: (usize, usize),
         fill: impl Fn(usize) + Send + 'static,
     ) -> Option<ID3D12Resource> {
-        let chunk = take_chunk(host()?, size, false)?;
+        let chunk = take_chunk(host()?, size, false, false)?;
         // Hold frame generation off for the presents that show this movie
         // plane; generated frames interpolate the still letterbox edges.
         // Ordinary one-byte UI textures can match Bink's exact `R8_UNORM`
@@ -13306,10 +13545,121 @@ impl Host {
         })
     }
 
-    /// A buffer in the card's own memory that the CPU maps, shaders read and
-    /// (with `written`) may write. The CPU should only write it: a read of the
-    /// mapping crosses the bus a few bytes at a time.
-    pub(crate) fn mapped_card_buffer(&self, size: u64, written: bool) -> Option<(ID3D12Resource, *mut u8)> {
+    /// Whether D3D12 Enhanced Barriers (`ID3D12GraphicsCommandList7::Barrier`,
+    /// `D3D12_FEATURE_D3D12_OPTIONS12::EnhancedBarriersSupported`) are enabled
+    /// (`VICTORY_ENHANCED_BARRIERS=1` by default; `=0` reverts to legacy
+    /// `ResourceBarrier` NULL UAV barriers).
+    pub(crate) fn enhanced_barriers(&self) -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            if std::env::var_os("VICTORY_ENHANCED_BARRIERS").is_some_and(|v| v == "0") {
+                return false;
+            }
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+            // SAFETY: writes `options` of the given size.
+            let ok = unsafe {
+                self.device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS12,
+                        (&raw mut options).cast(),
+                        size_of_val(&options) as u32,
+                    )
+                    .is_ok()
+            };
+            let supported = ok && options.EnhancedBarriersSupported.as_bool();
+            tracing::info!(supported, "D3D12 Enhanced Barriers (VICTORY_ENHANCED_BARRIERS)");
+            supported
+        })
+    }
+
+    /// Emits scoped per-buffer `D3D12_BUFFER_BARRIER`s before `CARD_COMPARE`
+    /// dispatches (syncing only the exact unique buffers compared, from shader/copy
+    /// writes to `COMPUTE_SHADING` `SHADER_RESOURCE`), falling back to a legacy
+    /// NULL `UAV` barrier if Enhanced Barriers are disabled or unsupported.
+    ///
+    /// # Safety
+    /// `list` must be an open command list on `self.device`.
+    unsafe fn emit_card_compare_barriers(&self, list: &ID3D12GraphicsCommandList, ranges: &[CardRange]) {
+        if self.enhanced_barriers()
+            && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>()
+        {
+            let mut seen: Vec<*mut std::ffi::c_void> = Vec::new();
+            let mut barriers: Vec<D3D12_BUFFER_BARRIER> = Vec::new();
+            for r in ranges {
+                if !r.compared || r.span.pieces == 0 {
+                    continue;
+                }
+                let raw = r.shadow.buffer.as_raw();
+                if seen.contains(&raw) {
+                    continue;
+                }
+                seen.push(raw);
+                barriers.push(D3D12_BUFFER_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING
+                        | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW
+                        | D3D12_BARRIER_SYNC_COPY,
+                    SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST,
+                    AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                    pResource: std::mem::ManuallyDrop::new(Some(r.shadow.buffer.clone())),
+                    Offset: 0,
+                    Size: u64::MAX,
+                });
+            }
+            if !barriers.is_empty() {
+                let group = D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_BUFFER,
+                    NumBarriers: barriers.len() as u32,
+                    Anonymous: D3D12_BARRIER_GROUP_0 {
+                        pBufferBarriers: barriers.as_ptr(),
+                    },
+                };
+                // SAFETY: `list7` is open and every `pResource` stays alive until
+                // dropped explicitly immediately after `Barrier`.
+                unsafe { list7.Barrier(&[group]) };
+                for b in &mut barriers {
+                    // SAFETY: each `ManuallyDrop` was initialized above and is dropped once.
+                    unsafe { std::mem::ManuallyDrop::drop(&mut b.pResource) };
+                }
+            }
+            return;
+        }
+        // SAFETY: caller guarantees open list.
+        unsafe {
+            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(None),
+                    }),
+                },
+            }]);
+        }
+    }
+
+    /// A write-only (CPU) / read-only (GPU) buffer in the card's own memory
+    /// mapped over ReBAR (`D3D12_HEAP_TYPE_GPU_UPLOAD`).
+    ///
+    /// Compile-time Trap T4a guard: always created with `D3D12_RESOURCE_FLAG_NONE`
+    /// (never `ALLOW_UNORDERED_ACCESS`), because GPU-writable buffers on
+    /// `GPU_UPLOAD` force 20+ GB write-combined readbacks and break skinning/hair.
+    pub(crate) fn mapped_card_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.mapped_card_buffer_with_flags(size, D3D12_RESOURCE_FLAG_NONE)
+    }
+
+    /// Diagnostic-only ReBAR `GPU_UPLOAD` buffer with `ALLOW_UNORDERED_ACCESS`,
+    /// reserved exclusively for `VICTORY_SAMPLED_MARKS=1` bitmask telemetry.
+    /// Never use for game shadows, scratch, or upload buffers.
+    pub(crate) fn mapped_card_diagnostic_uav(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.mapped_card_buffer_with_flags(size, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+    }
+
+    fn mapped_card_buffer_with_flags(
+        &self,
+        size: u64,
+        flags: D3D12_RESOURCE_FLAGS,
+    ) -> Option<(ID3D12Resource, *mut u8)> {
         if !self.mapped_card_memory() {
             return None;
         }
@@ -13330,11 +13680,7 @@ impl Host {
                 Quality: 0,
             },
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: if written {
-                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
-            } else {
-                D3D12_RESOURCE_FLAG_NONE
-            },
+            Flags: flags,
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
@@ -14833,6 +15179,112 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+
+    #[test]
+    fn nt_copy_wc_matches_memcpy_for_all_alignments_and_sizes() {
+        let mut src = vec![0u8; 8192 + 64];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = ((i * 131 + 17) ^ (i >> 3)) as u8;
+        }
+        let mut dst = vec![0xAAu8; 8192 + 64];
+        for &src_off in &[0usize, 1, 7, 16, 31, 32] {
+            for &dst_off in &[0usize, 1, 5, 16, 31, 32] {
+                for &len in &[0usize, 1, 31, 255, 256, 257, 383, 384, 511, 512, 1025, 4096, 8192] {
+                    dst.fill(0xAA);
+                    // SAFETY: both slices are in-bounds and non-overlapping.
+                    unsafe {
+                        super::nt_copy_wc(
+                            src.as_ptr().add(src_off),
+                            dst.as_mut_ptr().add(dst_off),
+                            len,
+                        );
+                    }
+                    assert_eq!(
+                        &dst[dst_off..dst_off + len],
+                        &src[src_off..src_off + len],
+                        "mismatch for src_off={src_off} dst_off={dst_off} len={len}"
+                    );
+                    if dst_off > 0 {
+                        assert!(dst[..dst_off].iter().all(|&b| b == 0xAA), "prefix clobbered");
+                    }
+                    assert!(dst[dst_off + len..].iter().all(|&b| b == 0xAA), "suffix clobbered");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rebar_scratch_and_enhanced_barriers_work_on_real_d3d12_device() {
+        use super::*;
+        let Some(host) = super::host() else {
+            return;
+        };
+        let list = host.new_list().expect("host list");
+        let (gpu, ptr) = list.scratch(4096).expect("scratch alloc");
+        assert!(gpu != 0 && gpu.is_multiple_of(256));
+        assert!(!ptr.is_null());
+
+        // Write pattern via non-temporal WC copy into scratch (ReBAR GPU_UPLOAD when supported).
+        let pattern: Vec<u8> = (0..4096usize).map(|i| ((i * 29 + 3) ^ (i >> 4)) as u8).collect();
+        // SAFETY: `ptr` is a valid 4096-byte scratch mapping; `pattern` is disjoint.
+        unsafe { super::nt_copy_wc(pattern.as_ptr(), ptr, pattern.len()) };
+
+        // Emit Enhanced Barrier (`D3D12_GLOBAL_BARRIER`) via `emit_uav_barrier`
+        // plus a per-buffer `D3D12_BUFFER_BARRIER` mixed with a legacy `CopyBufferRegion`
+        // readback to verify zero device removal on real hardware.
+        let (src_buf, src_off, _) = list.scratch_at(4096).expect("scratch_at");
+        let (dst_buf, dst_ptr) = host.shared_buffer(4096).expect("shared readback");
+        let uav_buf = host.uav_buffer(4096).expect("uav buffer");
+
+        // SAFETY: `src_buf` scratch offset has 4096 mapped bytes; commands are
+        // recorded on a fresh list and waited on before reading `dst_ptr`.
+        unsafe {
+            let src_ptr = {
+                let s = list.scratch.lock().unwrap_or_else(|e| e.into_inner());
+                (s.chunks[s.current].0.data + src_off as usize) as *mut u8
+            };
+            super::nt_copy_wc(pattern.as_ptr(), src_ptr, pattern.len());
+            list.list.CopyBufferRegion(&uav_buf, 0, &src_buf, src_off, 4096);
+            if host.enhanced_barriers()
+                && let Ok(list7) = list.list.cast::<ID3D12GraphicsCommandList7>()
+            {
+                let mut bar = [D3D12_BUFFER_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_COPY,
+                    SyncAfter: D3D12_BARRIER_SYNC_COPY,
+                    AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+                    AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    pResource: std::mem::ManuallyDrop::new(Some(uav_buf.clone())),
+                    Offset: 0,
+                    Size: u64::MAX,
+                }];
+                let grp = D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_BUFFER,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 {
+                        pBufferBarriers: bar.as_ptr(),
+                    },
+                };
+                list7.Barrier(&[grp]);
+                std::mem::ManuallyDrop::drop(&mut bar[0].pResource);
+            }
+            list.emit_uav_barrier();
+            list.list.CopyBufferRegion(&dst_buf, 0, &uav_buf, 0, 4096);
+            list.list.Close().expect("close list");
+            let cl: ID3D12CommandList = list.list.cast().expect("cast command list");
+            host.queue.ExecuteCommandLists(&[Some(cl)]);
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+            host.queue.Signal(&fence, 1).expect("signal");
+            fence
+                .SetEventOnCompletion(1, HANDLE::default())
+                .expect("wait fence");
+            assert!(
+                host.device.GetDeviceRemovedReason().is_ok(),
+                "D3D12 device must stay healthy after ReBAR scratch + Enhanced Barriers"
+            );
+            let got = std::slice::from_raw_parts(dst_ptr, 4096);
+            assert_eq!(got, pattern.as_slice(), "GPU readback through ReBAR + Enhanced Barrier mismatch");
+        }
     }
 }
 

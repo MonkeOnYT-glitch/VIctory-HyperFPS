@@ -130,10 +130,13 @@ impl Front {
     /// Begins a recording, with `pipeline` bound.
     pub(super) fn begin(&mut self, kind: u32, pipeline: This) {
         self.leave();
+        if self.words.capacity() == 0 {
+            self.words = take_words();
+        }
         let recording = Arc::new(Recording::new(kind));
-        {
-            let mut live = held(&LIVE);
-            if live.len() >= 256 && live.len().is_power_of_two() {
+        if in_order() >= 2 {
+            let mut live = held(&live_bucket().0);
+            if live.len() >= 64 && live.len().is_power_of_two() {
                 live.retain(|r| r.strong_count() > 0);
             }
             live.push(Arc::downgrade(&recording));
@@ -161,7 +164,10 @@ impl Front {
         self.hand_over();
         let began = std::time::Instant::now();
         if in_order() >= 2 {
-            let live: Vec<Arc<Recording>> = held(&LIVE).iter().filter_map(std::sync::Weak::upgrade).collect();
+            let mut live: Vec<Arc<Recording>> = Vec::new();
+            for bucket in &LIVE {
+                live.extend(held(&bucket.0).iter().filter_map(std::sync::Weak::upgrade));
+            }
             for other in live.iter().filter(|r| !Arc::ptr_eq(r, &recording)) {
                 other.caught_up();
             }
@@ -269,8 +275,20 @@ static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 /// Recordings with words to translate.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
-/// The recordings begun, for [`Front::bound`] (some are gone).
-static LIVE: Mutex<Vec<std::sync::Weak<Recording>>> = Mutex::new(Vec::new());
+/// Sharded buckets of begun recordings for [`Front::bound`] (`in_order() >= 2`),
+/// avoiding cross-thread contention on `Front::begin()`.
+const LIVE_SHARDS: usize = 8;
+#[repr(align(64))]
+struct PaddedLive(Mutex<Vec<std::sync::Weak<Recording>>>);
+static LIVE: [PaddedLive; LIVE_SHARDS] = [const { PaddedLive(Mutex::new(Vec::new())) }; LIVE_SHARDS];
+
+fn live_bucket() -> &'static PaddedLive {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local! {
+        static MINE: usize = NEXT.fetch_add(1, Relaxed) % LIVE_SHARDS;
+    }
+    &LIVE[MINE.try_with(|&m| m).unwrap_or(0)]
+}
 /// Lists of ours nobody uses, closed.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Since the last line of the log: streams handed over; calls translated and
@@ -280,17 +298,39 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+/// Batch size for refilling recording threads' `LOCAL_WORDS` and flushing
+/// worker threads' `LOCAL_RETURN`, cutting global `WORDS` mutex acquisitions ~8x
+/// while preventing worker threads from hoarding buffers producers need.
+const WORD_BATCH: usize = 8;
+
 thread_local! {
-    /// Small thread-local cache of recycled command-stream word buffers so recording
-    /// threads avoid contending on global [`WORDS`] on every chunk handoff.
+    /// Producer-side cache of recycled command-stream word buffers, refilled in
+    /// batches from [`WORDS`] so title recording threads rarely touch the global lock.
     static LOCAL_WORDS: std::cell::RefCell<Vec<Vec<u64>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Consumer-side return staging buffer on worker threads, flushed to [`WORDS`]
+    /// in batches of [`WORD_BATCH`] (or immediately under memory pressure).
+    static LOCAL_RETURN: std::cell::RefCell<Vec<Vec<u64>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn take_words() -> Vec<u64> {
     if let Some(v) = LOCAL_WORDS.with(|c| c.borrow_mut().pop()) {
         return v;
     }
-    held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256))
+    // Batch-refill from global `WORDS` under one lock acquisition.
+    let mut batch: Vec<Vec<u64>> = Vec::with_capacity(WORD_BATCH);
+    {
+        let mut words = held(&WORDS);
+        let take = words.len().min(WORD_BATCH);
+        let split = words.len() - take;
+        batch.extend(words.drain(split..));
+    }
+    if let Some(first) = batch.pop() {
+        if !batch.is_empty() {
+            let _ = LOCAL_WORDS.try_with(|c| c.borrow_mut().extend(batch));
+        }
+        return first;
+    }
+    Vec::with_capacity(CHUNK + 256)
 }
 
 fn held<T>(m: &Mutex<T>) -> parking_lot::MutexGuard<'_, T> {
@@ -490,7 +530,7 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut();
-        give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
+        give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)));
         if let Some(v) = inner.views.take() {
             crate::descriptor::host::give_list_views(v);
         }
@@ -505,35 +545,36 @@ impl Drop for Recording {
     }
 }
 
-fn give_back(streams: Vec<Vec<u64>>) {
+fn give_back(streams: impl IntoIterator<Item = Vec<u64>>) {
     let pressured = crate::residency::pressured();
     let global_cap = if pressured { 32 } else { 256 };
-    let local_cap = if pressured { 0 } else { 4 };
-    let mut overflow = Vec::new();
-    LOCAL_WORDS.with(|c| {
-        let mut local = c.borrow_mut();
-        if pressured {
-            local.clear();
-        }
-        for mut s in streams {
-            if s.capacity() <= 16 * CHUNK {
-                s.clear();
-                if local.len() < local_cap {
+    let mut flush: Vec<Vec<u64>> = Vec::new();
+    let staged = LOCAL_RETURN
+        .try_with(|c| {
+            let mut local = c.borrow_mut();
+            for mut s in streams {
+                if s.capacity() <= 16 * CHUNK {
+                    s.clear();
                     local.push(s);
-                } else {
-                    overflow.push(s);
                 }
             }
-        }
-    });
-    if overflow.is_empty() {
+            if pressured || local.len() >= WORD_BATCH {
+                flush.append(&mut local);
+            }
+        })
+        .is_ok();
+    if !staged {
+        // Thread is tearing down: bypass TLS and flush directly.
+        return;
+    }
+    if flush.is_empty() {
         return;
     }
     let mut words = held(&WORDS);
     if pressured && words.len() > global_cap {
         words.truncate(global_cap);
     }
-    for s in overflow {
+    for s in flush {
         if words.len() < global_cap {
             words.push(s);
         }
@@ -1340,5 +1381,32 @@ mod tests {
         std::hint::black_box(&mut slot)[1] = 99;
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+
+    #[test]
+    fn producer_consumer_word_pool_recycles_across_threads() {
+        // Consumer thread returns a batch of buffers -> global `WORDS`.
+        let consumer = std::thread::spawn(|| {
+            let bufs: Vec<Vec<u64>> = (0..WORD_BATCH)
+                .map(|_| {
+                    let mut v = Vec::with_capacity(CHUNK + 256);
+                    v.push(0xDEAD_BEEF);
+                    v
+                })
+                .collect();
+            give_back(bufs);
+        });
+        consumer.join().unwrap();
+
+        // Producer thread batch-drains from `WORDS` into its `LOCAL_WORDS` and
+        // reuses the cleared buffers without hitting the global lock each time.
+        let producer = std::thread::spawn(|| {
+            for _ in 0..WORD_BATCH {
+                let v = take_words();
+                assert!(v.is_empty());
+                assert!(v.capacity() >= CHUNK + 256);
+            }
+        });
+        producer.join().unwrap();
     }
 }

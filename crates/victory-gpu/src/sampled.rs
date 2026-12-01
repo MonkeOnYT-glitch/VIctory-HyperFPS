@@ -51,7 +51,7 @@ fn marks() -> Option<&'static Marks> {
             // In the card's memory where the CPU can map it: a shader reads
             // a mark at every texture read, and in the PC's memory each of
             // those crossed the bus (GPU time 3 ms a frame went to 200 ms).
-            let card = host.mapped_card_buffer(bytes, true);
+            let card = host.mapped_card_diagnostic_uav(bytes);
             let in_card = card.is_some();
             let (buffer, data) = match card {
                 Some(made) => made,
@@ -272,7 +272,7 @@ mod tests {
             return;
         };
         let bytes = u64::from(super::SAMPLED_MARKS) * 4;
-        let card = host.mapped_card_buffer(bytes, true);
+        let card = host.mapped_card_diagnostic_uav(bytes);
         println!("card memory the CPU maps: {}", card.is_some());
         let Some((_buffer, data)) = card.or_else(|| host.shared_buffer(bytes)) else {
             return;
