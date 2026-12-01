@@ -537,6 +537,7 @@ pub(crate) fn sync_heaps() {
         else {
             continue;
         };
+        crate::gpu_owned::pin_class4_range(start as usize, (end - start) as usize, "heap_sync");
         let step = u64::from(step);
         // Capped host heaps have no counterparts for the title slots reserved
         // for per-draw tables; raw writes there must not be mirrored.

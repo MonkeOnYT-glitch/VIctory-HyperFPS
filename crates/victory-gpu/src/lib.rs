@@ -181,6 +181,8 @@ mod book;
 #[cfg(windows)]
 mod gpudetile;
 #[cfg(windows)]
+mod gpu_owned;
+#[cfg(windows)]
 mod heap_marks;
 #[cfg(windows)]
 mod host;

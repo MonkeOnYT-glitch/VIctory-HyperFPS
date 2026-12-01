@@ -2439,8 +2439,12 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
             // Bit 0 of the answer: the page is in the working set.
             // SAFETY: plain data the query filled in.
             let valid = asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
+            let addr = (page + i) * KERNEL_PAGE;
             let mut byte = [0u8];
-            if valid || crate::host::read_into(((page + i) * KERNEL_PAGE) as *const u8, &mut byte) {
+            if valid
+                || crate::gpu_owned::is_owned_block(addr / crate::gpu_owned::BLOCK)
+                || crate::host::read_into(addr as *const u8, &mut byte)
+            {
                 there += 1;
             } else if all {
                 return (there, of);
@@ -2456,6 +2460,11 @@ fn committed_by_query(at: *const u8, len: usize) -> bool {
     let mut p = at as usize;
     let end = p + len;
     while p < end {
+        if crate::gpu_owned::is_owned_block(p / crate::gpu_owned::BLOCK) {
+            let next = ((p / crate::gpu_owned::BLOCK) + 1) * crate::gpu_owned::BLOCK;
+            p = next.min(end);
+            continue;
+        }
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
