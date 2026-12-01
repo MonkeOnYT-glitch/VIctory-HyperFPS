@@ -11001,8 +11001,9 @@ impl Batch {
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
         // Those known to copy nothing are said so here, unless they are very
-        // many: then beside the others.
-        const FEW: usize = 256;
+        // many: then beside the others. Filtering up to 1024 items inline with
+        // wait-free `JournalRead` avoids waking 5 worker threads for 80%-clean flushes.
+        const FEW: usize = 1024;
         let mut spans = spans;
         let many = spans.len() > FEW;
         if !many {
@@ -11173,7 +11174,7 @@ impl Batch {
         // from what the submission's asking found, before anything is asked
         // and any thread woken. (Thousands of them, the heap's buffer views
         // once a frame: on the threads, below.)
-        const FEW: usize = 256;
+        const FEW: usize = 1024;
         let light = crate::watch::light();
         if light && self.refreshes.len() <= FEW {
             let started = std::time::Instant::now();

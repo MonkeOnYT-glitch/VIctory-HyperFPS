@@ -679,7 +679,10 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 /// range).
 const AHEAD_GAP: usize = (8 << 20) / PAGE;
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
-const AHEAD_MAX: usize = (1 << 30) / PAGE;
+/// Capped at 64 MiB to match `xmem` slab and `memory.rs` arena boundaries so
+/// `ask_once_all` avoids cross-reservation `GetWriteWatch` failures and fans
+/// out large multi-arena ranges across parallel worker threads.
+const AHEAD_MAX: usize = (64 << 20) / PAGE;
 
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
@@ -3354,6 +3357,11 @@ fn guard_parts(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
     };
 
     for_each_stripe(first, last, |sf, sl, sid| {
+        // Lock-free fast-skip for clean published stripes: when a huge buffer
+        // has a single dirty block, skip locking all other clean stripes.
+        if light() && PUBLISHED.all(sf, sl) && !BESIDE.any(sf, sl) && !unsettled(sf, sl) {
+            return;
+        }
         let mut g = lock_one_timed(sid);
         if g.clean.all_set(sf, sl) && !BESIDE.any(sf, sl) && !unsettled(sf, sl) {
             return;
