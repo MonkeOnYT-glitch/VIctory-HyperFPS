@@ -1089,7 +1089,7 @@ pub(crate) fn ask_once_all(ranges: &[(usize, usize)], guarded: &[(usize, usize)]
         enum AskResult {
             None,
             Ww(Vec<(usize, usize)>, Vec<(usize, u16)>),
-            Guarded(usize, usize, Vec<usize>),
+            Guarded(usize, usize, Vec<(usize, u16)>),
         }
         let slots: Vec<Mutex<AskResult>> = (0..total_parallel).map(|_| Mutex::new(AskResult::None)).collect();
         crate::land::each_under(total_parallel, &|idx| {
@@ -1100,7 +1100,7 @@ pub(crate) fn ask_once_all(ranges: &[(usize, usize)], guarded: &[(usize, usize)]
                 *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = AskResult::Ww(a, w);
             } else {
                 let (first, last) = gspans[idx - n_groups];
-                if let Some(pages) = guard(first * PAGE, last * PAGE) {
+                if let Some(pages) = guard_parts(first * PAGE, last * PAGE) {
                     *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = AskResult::Guarded(first, last, pages);
                 }
             }
@@ -1114,8 +1114,8 @@ pub(crate) fn ask_once_all(ranges: &[(usize, usize)], guarded: &[(usize, usize)]
                 }
                 AskResult::Guarded(first, last, pages) => {
                     ahead.push((first, last));
-                    for p in pages {
-                        written.push((p, WHOLE));
+                    for (p, parts) in pages {
+                        written.push((p, parts));
                         guarded_written.push(p);
                     }
                 }
@@ -1140,10 +1140,10 @@ pub(crate) fn ask_once_all(ranges: &[(usize, usize)], guarded: &[(usize, usize)]
             ask_run_any(&merged[lo..hi], &mut ahead, &mut written);
         }
         for (first, last) in gspans {
-            if let Some(pages) = guard(first * PAGE, last * PAGE) {
+            if let Some(pages) = guard_parts(first * PAGE, last * PAGE) {
                 ahead.push((first, last));
-                for p in pages {
-                    written.push((p, WHOLE));
+                for (p, parts) in pages {
+                    written.push((p, parts));
                     guarded_written.push(p);
                 }
             }
@@ -1499,7 +1499,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             }
             #[cfg(feature = "diagnostics")]
             let guarding = std::time::Instant::now();
-            let written = guard(first * PAGE, last * PAGE).map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
+            let written = guard_parts(first * PAGE, last * PAGE);
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -1913,6 +1913,7 @@ struct Opened {
     at: std::time::Instant,
     others: Vec<usize>,
     hot: Option<std::time::Duration>,
+    strata: bool,
     /// The fault made the block writable; false when another fault opened it
     /// and it was settled in between, so a newer guard must be kept.
     took: bool,
@@ -2015,7 +2016,7 @@ fn open_unlocked(block: usize) -> bool {
     // After the protection: who settles it may let the block be guarded again.
     {
         let mut opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
-        opened.push(Opened { block, at, others, hot: hot(), took });
+        opened.push(Opened { block, at, others, hot: hot(), strata: card_strata(), took });
         TO_SETTLE.fetch_add(1, SeqCst);
     }
     #[cfg(feature = "diagnostics")]
@@ -2050,7 +2051,7 @@ fn settle_pending() {
             std::mem::take(&mut *opened)
         };
         let count = opened.len();
-        for Opened { block, at, mut others, hot, took } in opened {
+        for Opened { block, at, mut others, hot, strata, took } in opened {
             if !took {
                 // Another fault opened this block and was settled in between, so
                 // a guard taken since is still the one that owns the memory.
@@ -2096,7 +2097,7 @@ fn settle_pending() {
                 PUBLISHED.clear(block);
                 PROTECTED.clear(block);
             }
-            bg.opened_at(block, at, hot);
+            bg.opened_at(block, at, hot, strata);
             drop(sg);
             // (Another fault may have told the same views: they are not clean
             // now, and its own block keeps them so, `protect_alias`.)
@@ -2710,6 +2711,110 @@ fn clear_changing_left_alone() {
     }
 }
 
+// Generational Hot/Warm/Cold 4 KiB sub-card dirty-tracking (`VICTORY_CARD_STRATA=1`,
+// ON by default; `=0` disables).
+//
+// Cold blocks (>95% of views) use `PAGE_READONLY` + lock-free `PUBLISHED` bitmap.
+// Warm blocks (1-3 faults in 16 frames) step up rest duration `3 -> 5 -> 8 ms`.
+// Hot blocks (4+ faults in 16 frames, unaliased, capped at `MAX_HOT_BLOCKS = 512` = 32 MiB)
+// stay `PAGE_READWRITE` (0 VEH faults, 0 `VirtualProtect` IPIs) and diff their 16 x 4 KiB
+// sub-cards via runtime SIMD `XxHash3_64`, emitting exact `u16` `parts` bitmasks
+// (defeating Trap T5) and cooling back to Cold after `HOT_COOL_FRAMES` (60) clean frames.
+#[cfg(test)]
+thread_local! {
+    /// Whether generational card strata (`VICTORY_CARD_STRATA`) is active on this test thread.
+    /// Production (`#[cfg(not(test))]`) enables it by default (`VICTORY_CARD_STRATA=0` disables).
+    static STRATA_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[inline]
+fn card_strata() -> bool {
+    #[cfg(test)]
+    {
+        STRATA_IN_TEST.get()
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_STRATA").is_none_or(|v| v != "0"))
+    }
+}
+
+/// Marks any Tier-2 HOT blocks overlapping `[at, at + len)` uninitialized so
+/// host/GPU writes (`landed_beside`, `writing`, `told`) can never leave stale
+/// sub-card digests that mask a subsequent CPU overwrite back to old bytes.
+fn invalidate_hot_range(at: usize, len: usize) {
+    if len == 0 || HOT_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    if !HOT_BLOCKS.any(first, last) {
+        return;
+    }
+    for_each_stripe(first, last, |sf, sl, sid| {
+        let mut g = lock_one(sid);
+        for b in sf..sl {
+            if let Some(card) = g.hot_cards.get_mut(&b) {
+                card.initialized = false;
+                card.clean_frames = 0;
+            }
+        }
+    });
+}
+
+const MAX_HOT_BLOCKS: usize = 512;
+const HOT_FAULT_THRESHOLD: u8 = 4;
+const HOT_FAULT_WINDOW_FRAMES: u64 = 16;
+const HOT_COOL_FRAMES: u16 = 60;
+
+/// Lock-free bitmap of 64 KiB blocks currently in Tier-2 HOT `PAGE_READWRITE` sub-card mode.
+static HOT_BLOCKS: Bits = Bits::new();
+static HOT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Telemetry: 0=clean skips, 1=dirty hot checks, 2=dirty 4 KiB sub-cards emitted, 3=promotions, 4=cool-downs.
+static STRATA_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Per-block Tier-2 HOT state (144 B/block; <= 72 KiB L2-resident at 512 cap).
+struct HotCard {
+    digests: [u64; PARTS],
+    clean_frames: u16,
+    last_frame: u64,
+    initialized: bool,
+}
+
+#[inline]
+fn hash_hot_subcards(buf: &[u8; BLOCK]) -> [u64; PARTS] {
+    let mut out = [0u64; PARTS];
+    for (p, slot) in out.iter_mut().enumerate() {
+        let off = p * KERNEL_PAGE;
+        *slot = twox_hash::XxHash3_64::oneshot(&buf[off..off + KERNEL_PAGE]);
+    }
+    out
+}
+
+pub(crate) fn strata_report(frames: f64) {
+    if !card_strata() {
+        return;
+    }
+    let live = HOT_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+    let clean = STRATA_STATS[0].swap(0, std::sync::atomic::Ordering::Relaxed);
+    let dirty = STRATA_STATS[1].swap(0, std::sync::atomic::Ordering::Relaxed);
+    let subcards = STRATA_STATS[2].swap(0, std::sync::atomic::Ordering::Relaxed);
+    let promoted = STRATA_STATS[3].swap(0, std::sync::atomic::Ordering::Relaxed);
+    let cooled = STRATA_STATS[4].swap(0, std::sync::atomic::Ordering::Relaxed);
+    if live == 0 && clean == 0 && dirty == 0 && promoted == 0 {
+        return;
+    }
+    let f = frames.max(1.0);
+    let avg_sub = if dirty > 0 { subcards as f64 / dirty as f64 } else { 0.0 };
+    tracing::info!(
+        "card strata (VICTORY_CARD_STRATA): live {live}/{MAX_HOT_BLOCKS} hot blocks; per frame: \
+         {:.1} clean skips, {:.1} dirty diffs (avg {:.1}/16 4 KiB sub-cards); interval: +{promoted} promoted, -{cooled} cooled",
+        clean as f64 / f,
+        dirty as f64 / f,
+        avg_sub,
+    );
+}
+
 struct Guards {
     /// Blocks we made read-only.
     protected: Blocks,
@@ -2731,6 +2836,10 @@ struct Guards {
     /// Blocks opened by a write fault, when ([`rest`]), and how long they
     /// rest for being written again and again ([`hot`]; zero if not).
     opened: std::collections::HashMap<usize, (std::time::Instant, std::time::Duration), std::hash::BuildHasherDefault<PageHash>>,
+    /// Tier-1 WARM fault frequency tracker: `block -> (faults_in_window, window_start_frame)`.
+    warm_faults: std::collections::HashMap<usize, (u8, u64), std::hash::BuildHasherDefault<PageHash>>,
+    /// Tier-2 HOT 4 KiB sub-card diff state (unaliased, stays `PAGE_READWRITE`, 0 VEH faults).
+    hot_cards: std::collections::HashMap<usize, HotCard, std::hash::BuildHasherDefault<PageHash>>,
 }
 
 impl Guards {
@@ -2743,7 +2852,23 @@ impl Guards {
             foreign: BTreeSet::new(),
             aliased: Blocks::new(),
             opened: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+            warm_faults: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+            hot_cards: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
         })
+    }
+
+    fn evict_hot(&mut self, block: usize) -> bool {
+        if self.hot_cards.remove(&block).is_some() {
+            HOT_BLOCKS.clear(block);
+            let _ = HOT_COUNT.try_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |c| Some(c.saturating_sub(1)),
+            );
+            true
+        } else {
+            false
+        }
     }
 
     fn left_alone(&self, block: usize) -> bool {
@@ -2763,12 +2888,12 @@ impl Guards {
 
     /// A write fault opened `block`.
     fn opened(&mut self, block: usize) {
-        self.opened_at(block, std::time::Instant::now(), hot());
+        self.opened_at(block, std::time::Instant::now(), hot(), card_strata());
     }
 
     /// A write fault opened `block` at `at`; `hot`, as the faulting thread
     /// found [`hot`].
-    fn opened_at(&mut self, block: usize, at: std::time::Instant, hot: Option<std::time::Duration>) {
+    fn opened_at(&mut self, block: usize, at: std::time::Instant, hot: Option<std::time::Duration>, strata: bool) {
         const MANY: usize = 1 << 13;
         if self.opened.len() >= MANY {
             self.opened.retain(|_, (at, hot)| at.elapsed() < (*hot).max(std::time::Duration::from_millis(50)));
@@ -2779,12 +2904,60 @@ impl Guards {
         put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
         // Opened again within that time after its last rest: it rests that
         // long now.
-        let hot = hot
+        let mut rest_override = hot
             .filter(|&keep| {
                 self.opened.get(&block).is_some_and(|&(before, rested)| at.saturating_duration_since(before) < rested.max(rest()) + keep)
             })
             .unwrap_or_default();
-        self.opened.insert(block, (at, hot));
+        if strata {
+            let frame = crate::frame::current();
+            if self.warm_faults.len() >= MANY {
+                self.warm_faults.retain(|_, (_, wf)| frame.saturating_sub(*wf) <= HOT_FAULT_WINDOW_FRAMES);
+            }
+            let entry = self.warm_faults.entry(block).or_insert((0, frame));
+            if frame.saturating_sub(entry.1) > HOT_FAULT_WINDOW_FRAMES {
+                *entry = (1, frame);
+            } else {
+                entry.0 = entry.0.saturating_add(1);
+            }
+            let faults = entry.0;
+            if faults >= HOT_FAULT_THRESHOLD
+                && !self.hot_cards.contains_key(&block)
+                && HOT_COUNT.load(std::sync::atomic::Ordering::Relaxed) < MAX_HOT_BLOCKS
+                && !self.aliased.contains(block)
+                && !crate::gpu_owned::is_owned_block(block)
+                && !soft_block(block)
+                && !crate::inplace::has_aliases(block * BLOCK, (block + 1) * BLOCK)
+            {
+                self.hot_cards.insert(
+                    block,
+                    HotCard {
+                        digests: [0u64; PARTS],
+                        clean_frames: 0,
+                        last_frame: frame,
+                        initialized: false,
+                    },
+                );
+                HOT_BLOCKS.set(block);
+                HOT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                STRATA_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.warm_faults.remove(&block);
+                self.opened.remove(&block);
+                return;
+            }
+            // Tier-1 WARM adaptive rest: scales `rest()` (3 ms -> 5 ms -> 8 ms);
+            // stays 0 when `rest()` is disabled (`VICTORY_GUARD_REST=0` / tests).
+            let base_rest = rest();
+            if !base_rest.is_zero() {
+                let warm_rest = match faults {
+                    2 => base_rest.saturating_mul(5) / 3,
+                    3.. => base_rest.saturating_mul(8) / 3,
+                    _ => std::time::Duration::ZERO,
+                };
+                rest_override = rest_override.max(warm_rest);
+            }
+        }
+        self.opened.insert(block, (at, rest_override));
     }
 
     /// `block`'s page is guarded together with its other views ([`ALIASED`]
@@ -3078,6 +3251,7 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
         }
     }
     for &(at, len) in spans {
+        invalidate_hot_range(at, len);
         // A placed texture there changes with no descriptor written.
         crate::descriptor::host::remapped(at, len);
     }
@@ -3129,17 +3303,24 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
 /// For view memory: the pages of `[start, end)`'s blocks written since
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
+#[cfg(test)]
 fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+    guard_parts(start, end).map(|v| v.into_iter().map(|(p, _)| p).collect())
+}
+
+fn guard_parts(start: usize, end: usize) -> Option<Vec<(usize, u16)>> {
     // A range whose first block the guards hold already (read-only by our
-    // hand, or noted absent) is a view: no question to Windows.
+    // hand, noted absent, or Tier-2 HOT) is a view: no question to Windows.
     // `VICTORY_GUARD_ASK=1` asks every time, as before.
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
-        && (PROTECTED.any(first, first + 1) || {
-            let g = lock_one_timed(shard_of(first));
-            g.protected.contains(first) || g.absent.contains(first)
-        });
+        && (PROTECTED.any(first, first + 1)
+            || HOT_BLOCKS.any(first, first + 1)
+            || {
+                let g = lock_one_timed(shard_of(first));
+                g.protected.contains(first) || g.absent.contains(first)
+            });
     if !known && !is_view(start, end) {
         return None;
     }
@@ -3148,7 +3329,8 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     let now = std::time::Instant::now();
     let fast_scan = crate::host::submit_fast_2();
     let sharded = guards_shard();
-    let mut written = Vec::new();
+    let mut written_out: Vec<(usize, u16)> = Vec::new();
+    let mut hot_checks: Vec<(usize, [u64; PARTS], bool)> = Vec::new();
     let mut all_clean = true;
     let mut need_cover: Vec<(usize, Vec<usize>)> = Vec::new();
 
@@ -3195,18 +3377,18 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
                 }
             }
         }
-        let stripe_start = written.len();
+        let mut stripe_written: Vec<usize> = Vec::new();
         for word in sf / 64..sl.div_ceil(64) {
             let known_bits =
                 (g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word)) & !OPENING.word(word) & !TOLD.word(word);
-            written.extend(BitsOf(!known_bits & in_word(word * 64, sf, sl)).map(|bit| word * 64 + bit));
+            stripe_written.extend(BitsOf(!known_bits & in_word(word * 64, sf, sl)).map(|bit| word * 64 + bit));
         }
         // Lazily read under this shard's lock: a view made real meanwhile
         // (`title_memory_made_real`, which opens it under this lock) must not
         // be taken as still soft, guarded with no protection.
         let mut soft: Option<Vec<(usize, usize)>> = None;
         let mut run: Option<(usize, usize)> = None;
-        for &block in &written[stripe_start..] {
+        for &block in &stripe_written {
             if let Some((from, to)) = run
                 && to != block
             {
@@ -3220,6 +3402,22 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
                     soft = None;
                 }
             }
+            if HOT_BLOCKS.any(block, block + 1)
+                && let Some((digests, initialized)) = g.hot_cards.get(&block).map(|c| (c.digests, c.initialized))
+            {
+                if let Some((from, to)) = run.take() {
+                    let sr = soft.get_or_insert_with(|| soft_runs(sf * BLOCK, (sl - sf) * BLOCK));
+                    finish_run(&mut g, from, to, sr, &mut need_cover);
+                }
+                if g.left_alone(block) || g.foreign.contains(&block) || crate::gpu_owned::is_owned_block(block) {
+                    g.evict_hot(block);
+                    written_out.push((block, WHOLE));
+                } else {
+                    hot_checks.push((block, digests, initialized));
+                }
+                continue;
+            }
+            written_out.push((block, WHOLE));
             if unsettled(block, block + 1) {
                 if let Some((from, to)) = run.take() {
                     let sr = soft.get_or_insert_with(|| soft_runs(sf * BLOCK, (sl - sf) * BLOCK));
@@ -3261,6 +3459,66 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         }
     });
 
+    // Diff Tier-2 HOT 64 KiB blocks outside guard shard locks via SIMD 16x4 KiB XxHash3_64.
+    if !hot_checks.is_empty() {
+        thread_local! {
+            static HOT_BUF: std::cell::RefCell<Box<[u8; BLOCK]>> = std::cell::RefCell::new(Box::new([0u8; BLOCK]));
+        }
+        let frame = crate::frame::current();
+        HOT_BUF.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            for (block, prev_digests, initialized) in hot_checks {
+                if !crate::host::read_into((block * BLOCK) as *const u8, &mut buf[..]) {
+                    let mut g = lock_one(shard_of(block));
+                    g.evict_hot(block);
+                    written_out.push((block, WHOLE));
+                    continue;
+                }
+                let new_digests = hash_hot_subcards(&buf);
+                let mut parts = 0u16;
+                if !initialized {
+                    parts = WHOLE;
+                } else {
+                    for p in 0..PARTS {
+                        if new_digests[p] != prev_digests[p] {
+                            parts |= 1u16 << p;
+                        }
+                    }
+                }
+                let mut g = lock_one(shard_of(block));
+                if let Some(card) = g.hot_cards.get_mut(&block) {
+                    if !initialized || !card.initialized {
+                        card.digests = new_digests;
+                        card.initialized = true;
+                        card.clean_frames = 0;
+                        card.last_frame = frame;
+                        written_out.push((block, WHOLE));
+                    } else if parts != 0 {
+                        card.digests = new_digests;
+                        card.clean_frames = 0;
+                        card.last_frame = frame;
+                        written_out.push((block, parts));
+                        STRATA_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        STRATA_STATS[2].fetch_add(u64::from(parts.count_ones()), std::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        STRATA_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if frame != card.last_frame {
+                            card.last_frame = frame;
+                            card.clean_frames = card.clean_frames.saturating_add(1);
+                        }
+                        if card.clean_frames >= HOT_COOL_FRAMES {
+                            g.evict_hot(block);
+                            STRATA_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                } else {
+                    written_out.push((block, WHOLE));
+                }
+            }
+        });
+        written_out.sort_unstable_by_key(|&(b, _)| b);
+    }
+
     if all_clean {
         #[cfg(feature = "diagnostics")]
         tally(3, 1);
@@ -3274,8 +3532,8 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     }
 
     #[cfg(feature = "diagnostics")]
-    crate::faultbook::note(crate::faultbook::What::Asked, first, last, written.len() as u64);
-    Some(written)
+    crate::faultbook::note(crate::faultbook::What::Asked, first, last, written_out.len() as u64);
+    Some(written_out)
 }
 
 /// Whether `[start, end)` is view memory. The title's views lie in
@@ -3793,6 +4051,7 @@ fn open_range_impl(start: usize, end: usize, timed: bool) -> usize {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    invalidate_hot_range(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -3923,8 +4182,13 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
         let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
         let mut guarded = 0u64;
         for_each_stripe(first, last, |sf, sl, sid| {
-            let g = lock_one(sid);
+            let mut g = lock_one(sid);
             guarded += g.protected.range(sf..sl).count() as u64;
+            if HOT_BLOCKS.any(sf, sl) {
+                for b in sf..sl {
+                    g.evict_hot(b);
+                }
+            }
         });
         if pages {
             WRITTEN[2].fetch_add(guarded, Relaxed);
@@ -3943,10 +4207,19 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
 /// again - and are, the pages noted written, which also has the next check
 /// guard the new view ([`cover_aliased`]).
 pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
-    if crate::gpu_owned::any_owned() {
+    if crate::gpu_owned::any_owned() || HOT_COUNT.load(std::sync::atomic::Ordering::Relaxed) != 0 {
         for (at, n) in crate::inplace::all_views_of_section(section, offset, len) {
             if crate::gpu_owned::any_in(at, at.saturating_add(n)) {
                 crate::gpu_owned::demote_range(at, n, "alias_view_mapped");
+            }
+            let (first, last) = (at / BLOCK, at.saturating_add(n).div_ceil(BLOCK));
+            if HOT_BLOCKS.any(first, last) {
+                for_each_stripe(first, last, |sf, sl, sid| {
+                    let mut g = lock_one(sid);
+                    for b in sf..sl {
+                        g.evict_hot(b);
+                    }
+                });
             }
         }
     }
@@ -4306,6 +4579,8 @@ pub(crate) fn release_guard_block(block: usize) {
     g.protected.remove(block);
     g.clean.remove(block);
     g.unalias(block);
+    g.evict_hot(block);
+    g.warm_faults.remove(&block);
     PUBLISHED.clear(block);
     PROTECTED.clear(block);
 }
@@ -4327,6 +4602,7 @@ pub(crate) fn told(spans: &[(usize, usize)]) {
     let mut j = journal_mut();
     let now = next_asking();
     for &(at, len) in spans.iter().filter(|s| s.1 > 0) {
+        invalidate_hot_range(at, len);
         let mut blocks: Vec<(usize, u16)> = Vec::new();
         for page in at / KERNEL_PAGE..(at + len - 1) / KERNEL_PAGE + 1 {
             let (block, part) = (page / PARTS, 1u16 << (page % PARTS));
@@ -4457,6 +4733,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
                 g.protected.range(first..).next(),
                 g.absent.range(first..).next(),
                 g.foreign.range(first..).next().copied(),
+                g.hot_cards.keys().copied().filter(|&b| b >= first).min(),
             ]
             .into_iter()
             .flatten()
@@ -4491,6 +4768,12 @@ pub fn title_memory_freed(at: usize, len: usize) {
         for block in foreign {
             g.foreign.remove(&block);
         }
+        if HOT_BLOCKS.any(sf, sl) {
+            for block in sf..sl {
+                g.evict_hot(block);
+            }
+        }
+        g.warm_faults.retain(|block, _| !(sf..sl).contains(block));
         if g.protected.range(sf..sl).next().is_some() {
             any_protected = true;
         }
@@ -4562,6 +4845,12 @@ fn clear_stripe_metadata(g: &mut Guards, sf: usize, sl: usize, clear_hot: bool) 
     if clear_hot {
         g.opened.retain(|block, (_, hot)| hot.is_zero() || !range.contains(block));
     }
+    if HOT_BLOCKS.any(sf, sl) {
+        for block in sf..sl {
+            g.evict_hot(block);
+        }
+    }
+    g.warm_faults.retain(|block, _| !range.contains(block));
 }
 
 /// The runtime's way to make title memory it mapped only in its books
@@ -6460,7 +6749,7 @@ mod tests {
         PUBLISHED.clear(block(two));
         {
             let mut opened = OPENED.lock().unwrap();
-            opened.push(Opened { block: block(two), at: std::time::Instant::now(), others: vec![block(one)], hot: None, took: false });
+            opened.push(Opened { block: block(two), at: std::time::Instant::now(), others: vec![block(one)], hot: None, strata: false, took: false });
             TO_SETTLE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         assert!(unsettled(block(one), block(one) + 1));
@@ -6528,7 +6817,7 @@ mod tests {
         unsafe { windows_sys::Win32::System::Memory::VirtualProtect(two as *const _, BLOCK, PAGE_READWRITE, &mut old) };
         {
             let mut opened = OPENED.lock().unwrap();
-            opened.push(Opened { block: block(two), at: std::time::Instant::now(), others: vec![block(one)], hot: None, took: true });
+            opened.push(Opened { block: block(two), at: std::time::Instant::now(), others: vec![block(one)], hot: None, strata: false, took: true });
             TO_SETTLE.fetch_add(1, SeqCst);
         }
         assert_eq!(guard(one, one + BLOCK), Some(vec![block(one)]));
@@ -7281,5 +7570,91 @@ mod ask_holds {
         .join()
         .expect("spawned thread completes");
         assert!(!super::again_at(addr_b, 1, t0 + Duration::from_millis(2)));
+    }
+
+    #[test]
+    fn hot_strata_promotes_and_emits_exact_4k_subcard_masks_without_faults() {
+        use super::BLOCK;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+        };
+        super::STRATA_IN_TEST.set(true);
+        let (section, base) = unsafe {
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, BLOCK as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, BLOCK);
+            assert!(!view.Value.is_null());
+            (section, view.Value as usize)
+        };
+        struct DropView(*mut std::ffi::c_void, usize);
+        impl Drop for DropView {
+            fn drop(&mut self) {
+                super::title_memory_unmapping(self.1, BLOCK);
+                super::STRATA_IN_TEST.set(false);
+                unsafe {
+                    UnmapViewOfFile(windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS { Value: self.1 as *mut _ });
+                    CloseHandle(self.0);
+                }
+            }
+        }
+        let _drop = DropView(section, base);
+        let blk = base / BLOCK;
+
+        // Initial guard arms COLD PAGE_READONLY.
+        assert_eq!(super::guard_parts(base, base + BLOCK), Some(vec![(blk, super::WHOLE)]));
+        assert!(!super::writable(base), "cold block must be PAGE_READONLY");
+        assert!(!super::HOT_BLOCKS.any(blk, blk + 1));
+
+        // Simulate HOT_FAULT_THRESHOLD (4) write faults -> promotes to Tier-2 HOT.
+        for i in 0..super::HOT_FAULT_THRESHOLD {
+            unsafe { (base as *mut u32).write_volatile(0x1000 + u32::from(i)) };
+            assert!(super::writable(base));
+            if i + 1 < super::HOT_FAULT_THRESHOLD {
+                // Force immediate re-guard by clearing warm rest so next write faults.
+                {
+                    let mut g = super::lock_one(super::shard_of(blk));
+                    g.opened.remove(&blk);
+                }
+                assert_eq!(super::guard_parts(base, base + BLOCK), Some(vec![(blk, super::WHOLE)]));
+                assert!(!super::writable(base));
+            }
+        }
+        // Settle any unlocked fault so `opened_at` promotes the block to HOT.
+        super::settle_pending();
+        assert!(super::HOT_BLOCKS.any(blk, blk + 1), "4th fault must promote unaliased view block to HOT");
+        assert!(super::writable(base), "HOT block must stay PAGE_READWRITE");
+
+        // 1st asking after promotion initializes 16 x 4 KiB digests and reports WHOLE.
+        assert_eq!(super::guard_parts(base, base + BLOCK), Some(vec![(blk, super::WHOLE)]));
+        assert!(super::writable(base), "HOT block must NOT re-arm PAGE_READONLY");
+
+        // Untouched asking reports 0 dirty blocks (no Trap T5 amplification!).
+        assert_eq!(super::guard_parts(base, base + BLOCK), Some(Vec::new()));
+
+        // Write 1 dword in 4 KiB sub-card 0 (0 VEH faults, 0 VirtualProtect!): must emit exact 0x0001.
+        unsafe { ((base + 64) as *mut u32).write_volatile(0xDEAD_BEEF) };
+        assert_eq!(super::guard_parts(base, base + BLOCK), Some(vec![(blk, 1u16 << 0)]));
+        assert!(super::writable(base));
+
+        // Write 1 dword in sub-card 5 and sub-card 15: must emit exact (1<<5)|(1<<15).
+        unsafe {
+            ((base + 5 * super::KERNEL_PAGE + 12) as *mut u32).write_volatile(0xCAFE_1234);
+            ((base + 15 * super::KERNEL_PAGE + 4000) as *mut u32).write_volatile(0x5678_9ABC);
+        }
+        assert_eq!(
+            super::guard_parts(base, base + BLOCK),
+            Some(vec![(blk, (1u16 << 5) | (1u16 << 15))])
+        );
+
+        // Cool down after HOT_COOL_FRAMES clean frames -> returns cleanly to COLD PAGE_READONLY.
+        for _ in 0..super::HOT_COOL_FRAMES {
+            crate::frame::test_advance();
+            assert_eq!(super::guard_parts(base, base + BLOCK), Some(Vec::new()));
+        }
+        assert!(!super::HOT_BLOCKS.any(blk, blk + 1), "HOT block must cool back to COLD after 60 clean frames");
+        // Next asking re-arms COLD PAGE_READONLY.
+        assert_eq!(super::guard_parts(base, base + BLOCK), Some(vec![(blk, super::WHOLE)]));
+        assert!(!super::writable(base), "cooled block must re-arm PAGE_READONLY");
     }
 }

@@ -11971,6 +11971,7 @@ impl Meter {
         submit_split_line(frames);
         fresh_open_line(frames);
         crate::gpu_owned::report(frames);
+        crate::watch::strata_report(frames);
         crate::mesh_rest::line(frames);
         crate::heap_marks::line(frames);
         #[cfg(feature = "diagnostics")]
