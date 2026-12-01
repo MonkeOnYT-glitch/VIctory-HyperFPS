@@ -38,7 +38,7 @@ cargo build --release --bin victory
 | Variable | Default | Disable / Fallback |
 | --- | --- | --- |
 | `VICTORY_GPU_RESIDENT` | `1` | `0` (disable Class 2 GPU-owned pieces) |
-| `VICTORY_CARD_STRATA` | `1` | `0` (disable Hot/Warm/Cold sub-card tracker) |
+| `VICTORY_CARD_STRATA` | `0` | `1` (opt-in experimental 4 KiB hot sub-card hashing; default off to keep 5 ns `PUBLISHED` bitmap checks) |
 | `VICTORY_XMEM_SLAB_MB` | `64` | `0` (disable 64 MiB `xmem` section slabbing) |
 | `VICTORY_POOL_DECOMMIT` | `1` | `0` (disable `MEM_DECOMMIT` snapshot slabs) |
 | `VICTORY_PSO_CACHE` | `session` | `library` (revert to legacy `host-pipelines.bin`) |

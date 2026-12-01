@@ -521,32 +521,39 @@ unsafe impl Sync for CacheSession {}
 impl CacheSession {
     fn open(device: &ID3D12Device) -> Option<Self> {
         let dev9: ID3D12Device9 = device.cast().ok()?;
-        let desc = D3D12_SHADER_CACHE_SESSION_DESC {
-            Identifier: SHADER_CACHE_GUID,
-            Mode: D3D12_SHADER_CACHE_MODE_DISK,
-            Flags: D3D12_SHADER_CACHE_FLAG_DRIVER_VERSIONED,
-            MaximumInMemoryCacheSizeBytes: 16 << 20, // 16 MiB hard RAM cap
-            MaximumInMemoryCacheEntries: 4096,
-            MaximumValueFileSizeBytes: 2u32 << 30,   // 2 GiB incremental disk cap
-            Version: 1,
-        };
-        let mut session: Option<ID3D12ShaderCacheSession> = None;
-        // SAFETY: valid descriptor and out-pointer on a live `ID3D12Device9`.
-        match unsafe { dev9.CreateShaderCacheSession(&desc, &mut session) } {
-            Ok(()) => {
-                let session = session?;
-                tracing::info!(
-                    ram_cap_mb = 16,
-                    disk_cap_mb = 2048,
-                    "Win11 ID3D12Device9::CreateShaderCacheSession active (VICTORY_PSO_CACHE=library for legacy)"
-                );
-                Some(Self { session })
-            }
-            Err(e) => {
-                tracing::info!(error = %e, "ID3D12Device9::CreateShaderCacheSession unavailable; falling back to pipeline library");
-                None
+        // Per D3D12 `D3D12_SHADER_CACHE_SESSION_DESC` spec, `D3D12_SHADER_CACHE_MODE_DISK`
+        // requires `MaximumInMemoryCacheSizeBytes == 0` and `MaximumInMemoryCacheEntries == 0`
+        // (non-zero values return `E_INVALIDARG 0x80070057`), and `MaximumValueFileSizeBytes`
+        // must be `< 2 GiB` or `0` (runtime default).
+        let mut last_err = None;
+        for max_file in [512u32 << 20, 0u32] {
+            let desc = D3D12_SHADER_CACHE_SESSION_DESC {
+                Identifier: SHADER_CACHE_GUID,
+                Mode: D3D12_SHADER_CACHE_MODE_DISK,
+                Flags: D3D12_SHADER_CACHE_FLAG_DRIVER_VERSIONED,
+                MaximumInMemoryCacheSizeBytes: 0,
+                MaximumInMemoryCacheEntries: 0,
+                MaximumValueFileSizeBytes: max_file,
+                Version: 1,
+            };
+            let mut session: Option<ID3D12ShaderCacheSession> = None;
+            // SAFETY: valid descriptor and out-pointer on a live `ID3D12Device9`.
+            match unsafe { dev9.CreateShaderCacheSession(&desc, &mut session) } {
+                Ok(()) => {
+                    let session = session?;
+                    tracing::info!(
+                        disk_cap_mb = max_file >> 20,
+                        "Win11 ID3D12Device9::CreateShaderCacheSession active (VICTORY_PSO_CACHE=library for legacy)"
+                    );
+                    return Some(Self { session });
+                }
+                Err(e) => last_err = Some(e),
             }
         }
+        if let Some(e) = last_err {
+            tracing::info!(error = %e, "ID3D12Device9::CreateShaderCacheSession unavailable; falling back to pipeline library");
+        }
+        None
     }
 
     fn find(&self, key: &[u8]) -> Option<Vec<u8>> {
@@ -1513,6 +1520,11 @@ mod tests {
         let Ok(dev9) = host.device.cast::<ID3D12Device9>() else {
             return;
         };
+        // Also verify production `CacheSession::open` (DISK mode) succeeds on Win11.
+        assert!(
+            CacheSession::open(&host.device).is_some(),
+            "production DISK-mode CreateShaderCacheSession should succeed on Win11"
+        );
         let desc = D3D12_SHADER_CACHE_SESSION_DESC {
             Identifier: windows::core::GUID::from_u128(0x7c5a_8431_9f22_4d1a_9b6e_04a1_55f8_9999),
             Mode: D3D12_SHADER_CACHE_MODE_MEMORY,

@@ -2735,8 +2735,12 @@ fn card_strata() -> bool {
     }
     #[cfg(not(test))]
     {
+        // Off by default: live GTA VI telemetry showed 512 promoted hot blocks
+        // caused ~15,500 clean 64 KiB re-hashes/frame (~1 GB/frame, ~96 ms CPU)
+        // whereas `PAGE_READONLY` + lock-free `PUBLISHED` bitmap checks take ~5 ns.
+        // Opt-in via `VICTORY_CARD_STRATA=1`.
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_STRATA").is_none_or(|v| v != "0"))
+        *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_STRATA").is_some_and(|v| v == "1"))
     }
 }
 
