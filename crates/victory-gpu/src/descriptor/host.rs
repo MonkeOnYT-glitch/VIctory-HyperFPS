@@ -388,7 +388,7 @@ pub(crate) struct HostHeap {
     /// are due: such a texture is uploaded when a draw reads it through a
     /// table; one a shader picks by a computed index is brought up to date
     /// from here ([`HostHeap::texture_slots_due`]).
-    textures: Mutex<TextureQueue>,
+    textures: parking_lot::Mutex<TextureQueue>,
     /// What `textures` holds, read without its lock ([`QueueMarks`]).
     marks: std::sync::Arc<QueueMarks>,
     /// Capacity hints for [`Due`] (`again`, `fresh`, `checked`), pre-allocated
@@ -2763,7 +2763,7 @@ impl HostHeap {
             strides,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
-            textures: Mutex::new(TextureQueue::with_marks(marks.clone())),
+            textures: parking_lot::Mutex::new(TextureQueue::with_marks(marks.clone())),
             marks,
             due_hints: [const { std::sync::atomic::AtomicUsize::new(0) }; 3],
             tabled: (0..if sampler { 0 } else { count })
@@ -2868,7 +2868,7 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// (`super::queue_site`): for the places that hold it for many slots at a
 /// time, how long it was held is counted when it is let go.
 struct QueueGuard<'a> {
-    queue: std::sync::MutexGuard<'a, TextureQueue>,
+    queue: parking_lot::MutexGuard<'a, TextureQueue>,
     held: Option<(usize, std::time::Instant)>,
 }
 
@@ -2902,11 +2902,10 @@ impl HostHeap {
         use super::queue_site::{DUE, MADE_DUE, STALE};
         use std::sync::atomic::Ordering::Relaxed;
         let queue = match self.textures.try_lock() {
-            Ok(queue) => queue,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
+            Some(queue) => queue,
+            None => {
                 let started = std::time::Instant::now();
-                let queue = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+                let queue = self.textures.lock();
                 super::QUEUE_LOCK[1][site].fetch_add(super::waited(0, started), Relaxed);
                 queue
             }
