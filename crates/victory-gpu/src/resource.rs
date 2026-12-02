@@ -3125,13 +3125,14 @@ pub(crate) fn let_go_idle() {
         // A flush takes every copy idle that long, whatever the line says.
         _ if flush != 0 => (flush_idle_ms(flush).0, u64::MAX),
         Some([budget, used, ..]) if keep => {
-            // Cap trapped pool-free credit at 256 MiB during eviction so
-            // fragmented heaps still trigger block-aware eviction and drain
-            // back to WDDM; never evict for phantom `targets_room_kept`.
+            // Subtract the full free pool space (matching `weighed()`), so free
+            // texture blocks never trigger a self-feeding eviction loop that
+            // evicts hundreds of thousands of live scene textures while VRAM
+            // still has room.
             let free = crate::pool::texture_room();
             let line = room_line(budget);
             let bs = crate::pool::large_block_size();
-            let mut eff = used.saturating_sub(free.min(256 << 20)) + crate::shadow::card_room_kept();
+            let mut eff = used.saturating_sub(free) + crate::shadow::card_room_kept();
             if crate::pool::gate() && !block_room(bs, Some([budget, used, 0, 0])) {
                 eff = eff.max(blocks_full(line, free, bs));
             }
